@@ -6,6 +6,8 @@ const MAX_FRAMES: u64 = 400
 const TEXT_LIMIT: u64 = 4096
 const NAME_LIMIT: u64 = 200
 const COMMENT_LIMIT: u64 = 131072
+/// No page of an Ogg file is longer than this.
+const OGG_PAGE: u64 = 65307
 
 @derive(Eq, std.Show)
 pub struct Tags {
@@ -27,7 +29,7 @@ pub fn read_tags(fd: std.os.Fd, size: u64) -> Tags needs { std.sys.Fs } {
     } else if has_at(head, 4, b"ftyp") {
         read_mp4(fd, size, mut t)
     } else if has_at(head, 0, b"OggS") {
-        read_ogg(fd, mut t)
+        read_ogg(fd, size, mut t)
     } else if has_at(head, 0, b"RIFF") && has_at(head, 8, b"WAVE") {
         read_wav(fd, size, mut t)
     } else {
@@ -36,9 +38,27 @@ pub fn read_tags(fd: std.os.Fd, size: u64) -> Tags needs { std.sys.Fs } {
             read_flac(fd, size, audio + 4, mut t)
         } else {
             t.dur = mp3_length(fetch(fd, audio, 4096), size.saturating_sub(audio))
+            if t.title.is_empty() && size > 128 { read_id3v1(fetch(fd, size - 128, 128), mut t) }
         }
     }
     t
+}
+
+/// The oldest kind of tag: the last 128 bytes, with thirty for each name.
+priv fn read_id3v1(b: [u8], mut t: Tags) {
+    if b.len() < 128 || !has_at(b, 0, b"TAG") { return }
+    t.title = latin_text(b[3..33])
+    if t.artist.is_empty() { t.artist = latin_text(b[33..63]) }
+    if t.album.is_empty() { t.album = latin_text(b[63..93]) }
+}
+
+priv fn latin_text(b: [u8]) -> str {
+    let out: str = ""
+    for c in b {
+        if c == 0u8 { break }
+        push_code(mut out, c.to_u32())
+    }
+    clean(out, NAME_LIMIT)
 }
 
 /// Text of one ID3 value: a leading encoding byte, then Latin-1, UTF-16 or UTF-8.
@@ -53,10 +73,7 @@ pub fn id3_text(b: [u8]) -> str {
     } else if enc == 1u8 || enc == 2u8 {
         out = utf16_text(body, enc == 2u8)
     } else {
-        for c in body {
-            if c == 0u8 { break }
-            push_code(mut out, c.to_u32())
-        }
+        out = latin_text(body)
     }
     clean(out, NAME_LIMIT)
 }
@@ -162,8 +179,10 @@ pub fn picture_mime(b: [u8]) -> str {
     ""
 }
 
-/// Length in milliseconds of MPEG audio starting in `b`, from its frame count or its bit rate.
+/// Length in milliseconds of MPEG audio starting in `b`, from its frame count or its bit rate. Plain AAC
+/// looks much the same but tells neither, so the page finds out when it plays.
 pub fn mp3_length(b: [u8], audio_bytes: u64) -> u64 {
+    if b.len() > 1 && b[0] == 255u8 && (b[1] & 246u8) == 240u8 { return 0 }
     let at: u64 = 0
     while at + 4 <= b.len() {
         if b[at] == 255u8 && (b[at + 1] & 224u8) == 224u8 {
@@ -189,11 +208,12 @@ priv fn mp3_frame_length(b: [u8], at: u64, audio_bytes: u64) -> u64 {
     let hz: u64 = if v1 { HERTZ[hz_at] } else if ver == 2u8 { HERTZ[hz_at] / 2 } else { HERTZ[hz_at] / 4 }
     let mono: bool = (b[at + 3] >> 6u8) == 3u8
     let side: u64 = if v1 { if mono { 17 } else { 32 } } else { if mono { 9 } else { 17 } }
+    let samples: u64 = if v1 { 1152 } else { 576 }
     let x: u64 = at + 4 + side
     if (has_at(b, x, b"Xing") || has_at(b, x, b"Info")) && (be(b, x + 4, 4) & 1u64) == 1u64 {
-        let samples: u64 = if v1 { 1152 } else { 576 }
         return be(b, x + 8, 4) * samples * 1000 / hz
     }
+    if has_at(b, at + 36, b"VBRI") { return be(b, at + 50, 4) * samples * 1000 / hz }
     let kbps: u64 = if v1 { RATES_V1[rate_at] } else { RATES_V2[rate_at] }
     std.num.min(audio_bytes, 1099511627776u64) * 8 / kbps
 }
@@ -251,13 +271,33 @@ pub fn read_comments(b: [u8], from: u64, mut t: Tags) {
     }
 }
 
-priv fn read_ogg(fd: std.os.Fd, mut t: Tags) needs { std.sys.Fs } {
+priv fn read_ogg(fd: std.os.Fd, size: u64, mut t: Tags) needs { std.sys.Fs } {
     let b: Vec<u8> = fetch(fd, 0, 65536)
     if find_bytes(b, 0, b"OpusTags") is .Some(at) {
         read_comments(b, at + 8, mut t)
     } else if find_bytes(b, 0, b"\x03vorbis") is .Some(at) {
         read_comments(b, at + 7, mut t)
     }
+    let samples: u64 = last_sample(fetch(fd, size.saturating_sub(OGG_PAGE), OGG_PAGE))
+    if find_bytes(b, 0, b"OpusHead") is .Some(at) {
+        // Opus always counts 48000 samples a second, and the first few are not heard.
+        t.dur = samples.saturating_sub(le32(b, at + 10) & 65535u64) / 48
+    } else if find_bytes(b, 0, b"\x01vorbis") is .Some(at) {
+        let hz: u64 = le32(b, at + 12)
+        if hz > 0 { t.dur = samples * 1000 / hz }
+    }
+}
+
+/// How many samples an Ogg file has by its end, which the last page in `b` tells, or 0.
+priv fn last_sample(b: [u8]) -> u64 {
+    let at: u64 = b.len()
+    while at > 0 {
+        at -= 1
+        if b[at] != 79u8 || !has_at(b, at, b"OggS\x00") { continue }
+        let count: u64 = (le32(b, at + 10) << 32u64) | le32(b, at + 6)
+        if count > 0 && count < 1099511627776u64 { return count }
+    }
+    0
 }
 
 priv fn read_wav(fd: std.os.Fd, size: u64, mut t: Tags) needs { std.sys.Fs } {

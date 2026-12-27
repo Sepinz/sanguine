@@ -1,7 +1,7 @@
 // Jamendo, hearthis.at, Wikimedia Commons and SoundCloud. Run with: node --test tests/more.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { page, bare } from './page.mjs';
+import { page, bare, soon } from './page.mjs';
 
 const ID = '350990';
 function shop(answers, keys = {}) {
@@ -11,7 +11,7 @@ function shop(answers, keys = {}) {
     const [, body] = Object.entries(answers).find(([part]) => String(url).includes(part)) ?? [];
     return { ok: body !== undefined, status: body === undefined ? 404 : 200, json: async () => body };
   };
-  const made = page(['catalogs', 'more', 'match', 'find'], ['readLink', 'jamendoSearch', 'jamendoAsk', 'hearthisSearch', 'commonsSearch', 'soundcloudSong', 'songBehind', 'streamUrl', 'artUrls'], { fetch, URLSearchParams, pause: async () => {}, lists: { keys: { youtube: '', jamendo: '', ...keys } }, shelf: { tracks: [] } });
+  const made = page(['core', 'catalogs', 'more', 'match', 'find'], ['readLink', 'jamendoSearch', 'jamendoAsk', 'hearthisSearch', 'commonsSearch', 'soundcloudSong', 'songBehind', 'streamUrl', 'artUrls'], { fetch, URLSearchParams, setTimeout: soon, lists: { keys: { youtube: '', jamendo: '', ...keys } }, shelf: { tracks: [] } });
   return { ...made, asked };
 }
 

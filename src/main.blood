@@ -2,7 +2,9 @@
 namespace sanguine
 
 const DEFAULT_PORT: u16 = 7070u16
-const CLOUDFLARED: str = "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"
+/// How often the server wakes with nothing to do, to let go of pages that have waited long enough. News
+/// does not wait for this.
+const TICK_MS: u64 = 5000
 
 struct Options { port: u16 = DEFAULT_PORT, lan: bool = false, quiet: bool = false, home: str = "" }
 
@@ -114,7 +116,7 @@ pub fn main() -> u8 {
 /// Serves until the program ends, with the tunnel looked after beside it.
 fn serve_all(listener: std.os.Fd, state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>, port: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
     let options: http.ServeOptions = http.ServeOptions {
-        config: http.Config { max_body: 262144, idle_ms: 30000 }, max_conns: 512, tick_ms: .Some(1000),
+        config: http.Config { max_body: 262144, idle_ms: 30000 }, max_conns: 512, tick_ms: .Some(TICK_MS),
     }
     scope {
         let t = fork { tend_tunnel(share, port) }

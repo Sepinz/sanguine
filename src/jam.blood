@@ -12,6 +12,8 @@ pub const LEAD_MS: u64 = 700
 pub const GONE_MS: u64 = 45000
 /// How early a guest may report the end of a song of known length.
 const END_SLACK_MS: u64 = 4000
+/// No song is longer than a day.
+pub const DAY_MS: u64 = 86400000
 
 @derive(std.Json, Eq, std.Show)
 pub struct Item {
@@ -45,6 +47,8 @@ pub struct Jam {
     pub at: u64 = 0,
     pub members: Vec<Member> = [],
     pub next: u64 = 1,
+    /// Counts the changes to the queue alone, so that a pause does not send the whole queue again.
+    pub q: u64 = 1,
 }
 
 @derive(std.Json, Eq, std.Show)
@@ -56,7 +60,9 @@ pub struct JamView {
     pub v: u64,
     pub now: u64,
     pub open: bool,
-    pub items: Vec<Item>,
+    pub q: u64,
+    /// Left out for a page that has this queue already.
+    pub items: Option<Vec<Item>>,
     pub cur: u64,
     pub playing: bool,
     pub pos: u64,
@@ -71,6 +77,8 @@ pub struct Command {
     pub uid: u64 = 0,
     pub to: u64 = 0,
     pub pos: u64 = 0,
+    /// The queue the page has, by `Jam.q`, so the answer can leave it out.
+    pub q: u64 = 0,
     pub open: bool = false,
     pub item: Option<Item> = .None,
 }
@@ -78,10 +86,12 @@ pub struct Command {
 @derive(Eq, std.Show, Copy)
 pub enum Verdict { Done, Refused, Invalid, Full }
 
-/// What everybody in the jam may see. Member tokens stay on the server.
-pub fn Jam.view(j: Jam, now: u64) -> JamView {
+/// What everybody in the jam may see. Member tokens stay on the server, and the queue is left out for
+/// a page that `known`s it.
+pub fn Jam.view(j: Jam, now: u64, known: u64) -> JamView {
     JamView {
-        code: j.code.clone(), v: j.v, now, open: j.open, items: j.items.clone(), cur: j.cur,
+        code: j.code.clone(), v: j.v, now, open: j.open, q: j.q,
+        items: if known == j.q { .None } else { .Some(j.items.clone()) }, cur: j.cur,
         playing: j.playing, pos: j.pos, at: j.at,
         members: [MemberView { num: m.num, name: m.name.clone(), host: m.host } for m in j.members],
     }
@@ -119,10 +129,15 @@ pub fn same_secret(a: str, b: str) -> bool {
     a.len() == b.len() && a.len() > 0 && std.crypto.ct_eq(a, b)
 }
 
-/// Drops members who stopped asking for news; the host's seat is kept.
+/// Whether the member has asked for news lately.
+pub fn Member.here(m: Member, now: u64) -> bool { m.seen.saturating_add(GONE_MS) >= now }
+
+/// Drops members who stopped asking for news. The host's seat is kept, unless the host sits in a
+/// newer one: another browser, or this one after its cookie ran out.
 pub fn Jam.sweep(mut j: Jam, now: u64) {
     let before: u64 = j.members.len()
-    j.members.retain({ m => m.host || m.seen.saturating_add(GONE_MS) >= now })
+    let host_here: bool = j.members.any({ m => m.host && m.here(now) })
+    j.members.retain({ m => m.here(now) || (m.host && !host_here) })
     if j.members.len() != before { j.v += 1 }
 }
 
@@ -213,6 +228,7 @@ pub fn Jam.apply(mut j: Jam, who: u64, c: Command, now: u64) -> Verdict {
     }
     if name.is_empty() { return .Refused }
     let trusted: bool = host || j.open
+    let queue_op: bool = c.op == "add" || c.op == "remove" || c.op == "length" || c.op == "clear" || c.op == "move"
     let verdict: Verdict = if c.op == "add" {
         add_item(mut j, c, who, name, now)
     } else if c.op == "ended" {
@@ -231,7 +247,10 @@ pub fn Jam.apply(mut j: Jam, who: u64, c: Command, now: u64) -> Verdict {
     } else {
         drive(mut j, c, now)
     }
-    if verdict == .Done { j.v += 1 }
+    if verdict == .Done {
+        j.v += 1
+        if queue_op { j.q += 1 }
+    }
     verdict
 }
 
@@ -245,7 +264,7 @@ priv fn add_item(mut j: Jam, c: Command, who: u64, name: str, now: u64) -> Verdi
     j.next += 1
     j.items.push(Item {
         uid, src: it.src.clone(), id: it.id.clone(), title: clean(it.title, NAME_LIMIT),
-        artist: clean(it.artist, NAME_LIMIT), dur: std.num.min(it.dur, 86400000u64), by: name.clone(), who,
+        artist: clean(it.artist, NAME_LIMIT), dur: std.num.min(it.dur, DAY_MS), by: name.clone(), who,
     })
     if j.cur == 0 { start(mut j, uid, now) }
     .Done
@@ -257,14 +276,18 @@ pub fn Jam.fill(mut j: Jam, items: Vec<Item>, pos: u64, playing: bool, now: u64)
     let by: str = j.members[0].name.clone()
     for it in items { let _ = add_item(mut j, Command { op: "add", item: .Some(it.clone()) }, who, by, now) }
     if j.cur == 0 { return }
-    j.pos = std.num.min(pos, 86400000u64)
+    j.pos = std.num.min(pos, DAY_MS)
     j.playing = playing
 }
 
 priv fn remove_item(mut j: Jam, uid: u64, trusted: bool, who: u64, now: u64) -> Verdict {
     let .Some(i) = index_of(j, uid) else { return .Invalid }
     if !trusted && j.items[i].who != who { return .Refused }
-    if uid == j.cur { advance(mut j, now) }
+    if uid == j.cur {
+        let on: bool = j.playing
+        advance(mut j, now)
+        j.playing = on && j.cur != 0
+    }
     j.items.retain({ it => it.uid != uid })
     .Done
 }
@@ -275,7 +298,7 @@ priv fn note_length(mut j: Jam, c: Command, host: bool, who: u64) -> Verdict {
     let .Some(i) = index_of(j, c.uid) else { return .Invalid }
     if !host && j.items[i].who != who { return .Refused }
     if j.items[i].dur > 0 || c.pos == 0 { return .Invalid }
-    j.items[i].dur = std.num.min(c.pos, 86400000u64)
+    j.items[i].dur = std.num.min(c.pos, DAY_MS)
     .Done
 }
 
@@ -287,7 +310,7 @@ priv fn end_song(mut j: Jam, uid: u64, host: bool, now: u64) -> Verdict {
     let .Some(i) = index_of(j, uid) else { return .Invalid }
     let dur: u64 = j.items[i].dur
     let near_end: bool = dur > 0 && j.playhead(now) + END_SLACK_MS >= dur
-    let unknown: bool = dur == 0 && j.members.any({ m => m.host && m.seen.saturating_add(GONE_MS) < now })
+    let unknown: bool = dur == 0 && !j.members.any({ m => m.host && m.here(now) })
     if !host && !near_end && !unknown { return .Refused }
     advance(mut j, now)
     .Done
@@ -310,8 +333,9 @@ priv fn drive(mut j: Jam, c: Command, now: u64) -> Verdict {
         j.playing = false
         .Done
     } else if c.op == "seek" {
-        if j.cur == 0 { return .Invalid }
-        j.pos = std.num.min(c.pos, 86400000u64)
+        let .Some(i) = index_of(j, j.cur) else { return .Invalid }
+        let end: u64 = if j.items[i].dur > 0 { j.items[i].dur } else { DAY_MS }
+        j.pos = std.num.min(c.pos, end)
         j.at = now + 200
         .Done
     } else if c.op == "jump" {
@@ -319,7 +343,8 @@ priv fn drive(mut j: Jam, c: Command, now: u64) -> Verdict {
         start(mut j, c.uid, now)
         .Done
     } else if c.op == "next" {
-        advance(mut j, now)
+        // Two people may press Next on the same song, and it is only to be skipped once.
+        if c.uid == 0 || c.uid == j.cur { advance(mut j, now) }
         .Done
     } else if c.op == "clear" {
         let cur: u64 = j.cur

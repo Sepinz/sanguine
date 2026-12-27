@@ -21,11 +21,21 @@ const KEY_TROUBLE = [YOUTUBE_KEY, YOUTUBE_OFF, YOUTUBE_LIMITED];
 
 const asksFor = (song, artist) => [artist, plainTitle(song.title)].map(plainText).filter(Boolean).join(' ');
 
-/* Your files by title, made once for each reading of the library. */
-let byTitle = { tracks: null, map: new Map() };
+/* Your files by title. Made for a search and forgotten after it, as a big library makes it big. */
+const NO_TITLES = { tracks: null, map: new Map() };
+let byTitle = NO_TITLES;
+function titlesOf(tracks) {
+  const map = new Map();
+  for (const track of tracks) {
+    const title = plainTitle(track.title);
+    if (map.has(title)) map.get(title).push(track);
+    else map.set(title, [track]);
+  }
+  return { tracks, map };
+}
 function findLocal(song) {
   const tracks = shelf.tracks ?? [];
-  if (byTitle.tracks !== tracks) byTitle = { tracks, map: Map.groupBy(tracks, (track) => plainTitle(track.title)) };
+  if (byTitle.tracks !== tracks) byTitle = titlesOf(tracks);
   const named = (title) => byTitle.map.get(title) ?? [];
   return bestOf(song, [...named(plainTitle(song.title)), ...named(shortTitle(song.title))], () => true);
 }
@@ -115,6 +125,7 @@ async function findAll(songs, { key, place, stopped, settled = () => false }) {
     const mine = findLocal(song);
     if (mine) end(song, mine);
   }
+  byTitle = NO_TITLES;
   const reason = await askAudius([...left.values()].filter((song) => !song.tried), stopped, async (song) => {
     if (!settled(song)) end(song, await twice(() => findAudius(song)), 'free');
   });

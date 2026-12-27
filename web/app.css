@@ -14,8 +14,9 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html, body { height: 100%; margin: 0; }
+html { background: var(--ink); }
+body::before { content: ""; position: fixed; inset: 0; z-index: -1; background: radial-gradient(120vh 90vh at 22% 42%, #3a1319 0%, var(--ink) 68%); }
 body {
-  background: radial-gradient(120vh 90vh at 22% 42%, #3a1319 0%, var(--ink) 68%) fixed var(--ink);
   color: var(--bone);
   font: 15px/1.45 var(--text);
   display: grid;
@@ -111,7 +112,7 @@ body:not(.host) .host-only { display: none !important; }
 .quiet { color: var(--dust); font-size: 14px; padding: 4px 0; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 4px; }
 .quiet:hover { color: var(--bone); }
 
-.rows { overflow-y: auto; flex: 1; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.rows { overflow-y: auto; overscroll-behavior: contain; flex: 1; min-height: 0; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 .row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto auto; gap: 14px; align-items: center; padding: 7px 8px 7px 0; content-visibility: auto; contain-intrinsic-size: auto 58px; border-radius: 6px; }
 .row:hover, .row:focus-within { background: linear-gradient(90deg, transparent, var(--well) 20%); }
 .row .cover { width: 44px; height: 44px; border-radius: 4px; background: var(--raise); object-fit: cover; display: block; }
@@ -136,7 +137,8 @@ body:not(.host) .host-only { display: none !important; }
 .note .trouble { flex: 1 0 100%; margin-top: 6px; }
 .group { font: 700 17px/1.2 var(--display); padding: 20px 0 8px; }
 .more { height: 1px; }
-#queue .row { grid-template-columns: minmax(0, 1fr) auto auto; contain-intrinsic-size: auto 48px; animation: slide .35s var(--ease); }
+#queue .row { grid-template-columns: minmax(0, 1fr) auto auto; contain-intrinsic-size: auto 48px; }
+#queue .new { animation: slide .35s var(--ease); }
 @keyframes slide { from { opacity: 0; transform: translateX(18px); } }
 
 .queue { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
@@ -181,17 +183,32 @@ h2 { font: 700 21px/1.1 var(--display); }
 .returned { place-self: center; padding: 32px; text-align: center; font: 700 24px/1.3 var(--display); }
 .toast { position: fixed; inset: auto auto 26px 50%; margin: 0; border: 0; transform: translateX(-50%); background: var(--bone); color: var(--ink); padding: 11px 18px; border-radius: 8px; max-width: min(520px, calc(100vw - 32px)); box-shadow: 0 12px 40px #000a; }
 
-@media (max-width: 860px) {
-  body { overflow: auto; display: block; }
+/* Small screens, and phones on their side: the page scrolls as a whole. */
+@media (max-width: 860px), (max-height: 540px) {
+  html, body { height: auto; }
+  /* A layer of its own, so that scrolling does not paint it again. */
+  body::before { will-change: transform; }
+  body { overflow: visible; display: block; }
   .top { padding: 14px 18px; gap: 12px 20px; flex-wrap: wrap; }
   .tabs { order: 3; flex: 1 0 100%; }
   .jam-button { margin-left: auto; }
   .room { display: flex; flex-direction: column; gap: 26px; padding: 6px 18px 32px; }
   .disc { width: min(78vw, 340px); }
-  .shelf { order: 3; min-height: 100vh; }
+  .shelf { order: 3; min-height: 100vh; min-height: 100dvh; }
   .rows { overflow: visible; }
   #queue { max-height: 42vh; overflow-y: auto; }
   .row .act, .key.small { width: 44px; height: 44px; }
+  /* iPhones zoom in on fields with smaller letters. */
+  .field { font-size: 16px; }
+}
+/* On its side a phone has no height for the record above the keys, so they sit next to it. */
+@media (max-height: 540px) and (min-width: 600px) {
+  .deck { display: grid; grid-template: 1fr auto auto auto 1fr / auto minmax(0, 1fr); gap: 14px 36px; justify-items: center; }
+  .disc { grid-row: 1 / -1; width: min(66vh, 320px); }
+  .now { grid-row: 2; }
+  .keys { grid-row: 3; }
+  .sync { grid-row: 4; }
+  .tabs { order: 0; flex: 1; gap: 18px; }
 }
 @media (max-width: 480px) {
   .tabs { gap: 8px; justify-content: space-between; }
@@ -199,7 +216,10 @@ h2 { font: 700 21px/1.1 var(--display); }
   .keys { gap: 6px; }
   .volume input { width: 54px; }
 }
+@media (max-width: 350px) {
+  .disc.video { min-width: 0; width: 100%; }
+}
 @media (prefers-reduced-motion: reduce) {
-  #queue .row { animation: none; }
+  #queue .new { animation: none; }
   * { transition: none !important; }
 }

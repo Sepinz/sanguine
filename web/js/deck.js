@@ -22,9 +22,10 @@ const TUBE_LEAD_MAX_MS = 3000;
 const PLAY_SHAPE = 'M8 5v14l11-7z';
 const PAUSE_SHAPE = 'M7 5h4v14H7zM13 5h4v14h-4z';
 
-/* `ready`: the sound belongs to the current song. `blocked`: why this device is silent although the
+/* `ready`: the sound belongs to the current song. `loading`: it is on its way. `startAt`: where it is to
+   begin. `on`: whether the queue was playing when last looked at. `blocked`: why this device is silent although the
    queue plays, or ''. `preview`: where the rim is being moved to, or null. */
-const deck = { key: '', load: 0, ready: false, failed: false, blocked: '', waiting: false, jumps: 0, tubeLead: 0, lastJump: 0, lastEnd: 0, told: '', startTimer: 0, preview: null, held: false, seekTimer: 0, badInRow: 0, retries: 0 };
+const deck = { key: '', load: 0, url: '', startAt: 0, ready: false, loading: false, failed: false, on: false, timer: 0, blocked: '', waiting: false, jumps: 0, tubeLead: 0, lastJump: 0, lastEnd: 0, told: '', startTimer: 0, preview: null, held: false, seekTimer: 0, badInRow: 0, retries: 0 };
 
 const deckKey = (song) => (song ? `${room.jam?.code ?? 'solo'}/${song.uid}` : '');
 /* Radio and live videos have no end and no place to go back to. */
@@ -34,47 +35,69 @@ const songLength = (song) => (endless(song) ? 0 : song?.dur || (Number.isFinite(
 /* Where the song should be, in milliseconds: the jam's playhead, or simply where the sound is. */
 function playhead() {
   const jam = room.jam;
-  if (!jam) return sound.currentTime * 1000;
+  if (!jam) return deck.ready ? sound.currentTime * 1000 : deck.startAt;
   return jam.playing ? jam.pos + Math.max(0, serverNow() - jam.at) : jam.pos;
 }
 
+/* Goes to a place in the song, or notes it for when there is a sound. Only for listening alone. */
+function moveTo(ms) {
+  if (deck.ready) sound.currentTime = ms / 1000;
+  else deck.startAt = ms;
+}
+
 /* Brings the sound in line with the queue. Safe to call at any time. */
-async function follow() {
+function follow() {
   const song = songNow();
-  if (deckKey(song) !== deck.key) await loadSong(song);
+  if (deckKey(song) !== deck.key) loadSong(song);
   else steer();
 }
 
-async function loadSong(song, retries = 0) {
-  const mine = ++deck.load;
-  Object.assign(deck, { key: deckKey(song), ready: false, failed: false, preview: null, held: false, jumps: 0, retries });
+/* Nothing is downloaded for a song that only waits. In a jam it is, so that everybody starts together,
+   except for radio, which would run on unheard. */
+const wantsSound = (song) => queueNow().playing || (Boolean(room.jam) && !isLive(song));
+
+function loadSong(song) {
+  Object.assign(deck, { key: deckKey(song), load: deck.load + 1, url: '', ready: false, loading: false, failed: false, preview: null, held: false, jumps: 0, retries: 0, startAt: 0 });
   clearTimeout(deck.seekTimer);
   clearTimeout(deck.startTimer);
   audio.pause();
   audio.playbackRate = 1;
   sound = PLAYERS[song?.src] ?? audio;
   for (const player of [tube, cloud]) if (player !== sound) player.close();
-  if (!song || sound !== audio) {
-    audio.removeAttribute('src');
-    audio.load();
-  }
+  if (!song || sound !== audio || !wantsSound(song)) letGo();
   showSong(song);
   if (!song) return;
   if (sound !== audio) {
     sound.open(song.id);
     deck.ready = true;
-    steer();
-    return;
   }
+  steer();
+}
+
+/* Ends the download and gives its memory back. */
+function letGo() {
+  if (sound === audio) deck.ready = false;
+  if (!audio.hasAttribute('src')) return;
+  audio.removeAttribute('src');
+  audio.load();
+}
+
+async function openSound(song) {
+  const mine = ++deck.load;
+  deck.loading = true;
   try {
-    const url = await streamUrl(song);
+    const url = deck.url || await streamUrl(song);
     if (mine !== deck.load) return;
-    if (audio.src === new URL(url, location.href).href && !audio.error) audio.currentTime = 0;
-    else audio.src = url;
-    deck.ready = true;
+    const from = isLive(song) ? 0 : playhead();
+    audio.src = url;
+    if (from > 0) audio.currentTime = from / 1000;
+    Object.assign(deck, { url, ready: true, loading: false });
+    if (isLive(song) && $('art').hidden) showArt(song);
     steer();
   } catch (e) {
-    if (mine === deck.load) songFailed(song, e.message);
+    if (mine !== deck.load) return;
+    deck.loading = false;
+    songFailed(song, e.message);
   }
 }
 
@@ -93,17 +116,29 @@ function startSound() {
 
 function steer() {
   const song = songNow();
-  if (!song || !deck.ready || deckKey(song) !== deck.key) return;
-  if (!queueNow().playing) {
-    clearTimeout(deck.startTimer);
-    deck.failed = false;
-    sound.pause();
-    if (room.jam && !endless(song)) moveSound(room.jam.pos);
-    if (deck.preview === null) showTime(playhead());
+  if (!song || deckKey(song) !== deck.key) return;
+  const { playing } = queueNow();
+  if (playing && !deck.on) deck.failed = false;
+  deck.on = playing;
+  if (!deck.ready && !deck.loading && !deck.failed && wantsSound(song)) {
+    openSound(song);
     return;
   }
-  if (room.jam) keepInStep(room.jam, song);
+  if (!playing) rest(song);
+  else if (!deck.ready) return;
+  else if (room.jam) keepInStep(room.jam, song);
   else startSound();
+}
+
+/* Paused radio is let go of: it would go on loading, and come back with what was on back then. */
+function rest(song) {
+  clearTimeout(deck.startTimer);
+  if (deck.ready) {
+    sound.pause();
+    if (isLive(song)) letGo();
+    else if (room.jam && !endless(song)) moveSound(room.jam.pos);
+  }
+  if (deck.preview === null) showTime(playhead());
 }
 
 function moveSound(ms) {
@@ -154,17 +189,35 @@ function keepInStep(jam, song) {
   }
 }
 
+/* What an <audio> says when the connection was lost halfway. */
+const NETWORK_ERROR = 2;
+const TRIES = 4;
+
+/* Goes back in where the sound was lost, waiting a little longer each time. */
+async function tryAgain(song) {
+  const mine = ++deck.load;
+  const startAt = isLive(song) ? 0 : playhead();
+  letGo();
+  Object.assign(deck, { startAt, loading: true, retries: deck.retries + 1, url: isLive(song) ? '' : deck.url });
+  await pause(1200 * deck.retries);
+  if (mine !== deck.load) return;
+  deck.loading = false;
+  steer();
+}
+
 /* One bad song should not end the evening, but a row of them means something is wrong. */
 async function songFailed(song, text) {
-  const { key, retries } = deck;
-  if (isLive(song) && retries < 4) {
-    await pause(1500 * (retries + 1));
-    if (deck.key === key && queueNow().playing) loadSong(song, retries + 1);
+  const { key } = deck;
+  const { playing } = queueNow();
+  const lost = isLive(song) || (sound === audio && audio.error?.code === NETWORK_ERROR);
+  if (lost && playing && deck.retries < TRIES) {
+    tryAgain(song);
     return;
   }
   toast(text || `“${song.title}” could not be played.`);
-  if (!queueNow().playing || deck.failed) return;
+  const known = deck.failed;
   deck.failed = true;
+  if (!playing || known) return;
   deck.badInRow += 1;
   if (room.jam && !room.me.host) return;
   if (deck.badInRow > 3) {
@@ -211,11 +264,11 @@ function wireSound() {
   onSound('pressed', videoPressed);
 }
 
-/* YouTube and SoundCloud tell how long a song is only once it plays. The host, or whoever added it, passes that on:
+/* Some songs tell how long they are only once they play. The host, or whoever added it, passes that on:
    the queue can show it, and the jam can move on when the host's own device is silent. */
 function tellLength() {
   const song = currentSound();
-  if (sound === audio || !song || song.dur || deck.told === deck.key || sound.live || sound.readyState < 4 || !(sound.duration > 0)) return;
+  if (!song || song.dur || deck.told === deck.key || endless(song) || sound.readyState < 4 || !(sound.duration > 0 && sound.duration < Infinity)) return;
   if (room.jam && !room.me.host && song.who !== room.me.num) return;
   deck.told = deck.key;
   act('length', { uid: song.uid, pos: Math.round(sound.duration * 1000) });
@@ -249,7 +302,7 @@ async function seekTo(ms) {
   deck.preview = pos;
   showTime(pos);
   if (room.jam) await act('seek', { pos });
-  else sound.currentTime = pos / 1000;
+  else moveTo(pos);
   if (!deck.held) deck.preview = null;
 }
 
@@ -265,8 +318,12 @@ function nudge(ms) {
 function goBack() {
   const { items, cur } = queueNow();
   const at = items.findIndex((item) => item.uid === cur);
-  if (at < 0) return;
-  if (playhead() > 4000 || at === 0) seekTo(0);
+  if (at < 0) {
+    if (items.length) act('jump', { uid: items.at(-1).uid });
+    return;
+  }
+  const again = at === 0 || (playhead() > 4000 && !endless(items[at]));
+  if (again) seekTo(0);
   else act('jump', { uid: items[at - 1].uid });
 }
 
@@ -283,7 +340,7 @@ function showSong(song) {
   $('nowTitle').textContent = song?.title ?? 'Nothing playing';
   $('nowArtist').textContent = song ? song.artist || (isLive(song) ? 'Live radio' : 'Unknown artist') : 'Pick a song to begin.';
   document.title = song ? `${song.title} · Sanguine` : 'Sanguine';
-  $('art').hidden = true;
+  forgetArt();
   $('disc').classList.toggle('video', song?.src in PLAYERS);
   $('screen').hidden = !(song?.src in PLAYERS);
   showTime(0);
@@ -294,9 +351,19 @@ function showSong(song) {
   showSystemControls(song, '');
 }
 
+/* A picture that is still on its way must not land on the next song. */
+function forgetArt() {
+  const art = $('art');
+  art.hidden = true;
+  art.onload = null;
+  art.onerror = null;
+  art.removeAttribute('src');
+}
+
 async function showArt(song) {
+  const { key } = deck;
   const urls = await artUrls(song).catch(() => []);
-  if (!urls.length || songNow()?.uid !== song.uid) return;
+  if (!urls.length || deck.key !== key) return;
   const art = $('art');
   art.onload = () => { art.hidden = false; showSystemControls(song, art.src); };
   showPicture(art, urls, () => { art.hidden = true; });
@@ -312,10 +379,10 @@ function showTime(ms) {
   const length = songLength(song);
   const at = length ? Math.min(ms, length) : ms;
   const part = length ? at / length : 0;
-  $('timeNow').textContent = sound.live ? '' : clockText(at);
-  $('timeAll').textContent = endless(song) ? 'Live' : clockText(length);
+  const told = [setText($('timeNow'), sound.live ? '' : clockText(at)), setText($('timeAll'), endless(song) ? 'Live' : clockText(length))];
   $('rimFill').style.strokeDasharray = `${part * 1000} 1000`;
   $('beads').setAttribute('transform', `rotate(${part * 360} 200 200)`);
+  if (!told.includes(true)) return;
   const slider = $('rim');
   slider.classList.toggle('idle', !length);
   slider.setAttribute('aria-valuemax', Math.round(length / 1000));
@@ -338,30 +405,43 @@ function showSync(text) {
   $('sync').hidden = !text;
 }
 
+/* The page only wakes up again and again while something plays. */
+const TICK_MS = 250;
+function keepTime() {
+  const { playing } = queueNow();
+  if (playing === Boolean(deck.timer)) return;
+  clearInterval(deck.timer);
+  deck.timer = playing ? setInterval(tick, TICK_MS) : 0;
+}
+
+function tick() {
+  if (room.jam) steer();
+  tellLength();
+  if (!document.hidden && deck.preview === null) showTime(playhead());
+}
+
 /* ---- hands ---- */
 
 function wireDeck() {
   wireRim();
   wireSound();
   $('play').addEventListener('click', togglePlay);
-  $('next').addEventListener('click', () => act('next'));
+  $('next').addEventListener('click', skipSong);
   $('prev').addEventListener('click', goBack);
   const volume = $('volume');
   const setVolume = () => { audio.volume = tube.volume = cloud.volume = (volume.value / 100) ** 2; };
   volume.value = memory.get('volume', 80);
+  /* iPhones only have the volume of the phone itself. */
+  audio.volume = 0.5;
+  volume.parentElement.hidden = audio.volume !== 0.5;
   setVolume();
-  volume.addEventListener('input', () => { setVolume(); memory.set('volume', Number(volume.value)); });
+  volume.addEventListener('input', setVolume);
+  volume.addEventListener('change', () => memory.set('volume', Number(volume.value)));
   if ('mediaSession' in navigator) {
     const sounding = () => queueNow().playing && !deck.blocked;
-    const hands = { play: () => { if (!sounding()) togglePlay(); }, pause: () => { if (sounding()) togglePlay(); }, nexttrack: () => act('next'), previoustrack: goBack };
+    const hands = { play: () => { if (!sounding()) togglePlay(); }, pause: () => { if (sounding()) togglePlay(); }, nexttrack: skipSong, previoustrack: goBack };
     for (const [name, run] of Object.entries(hands)) navigator.mediaSession.setActionHandler(name, run);
   }
-  setInterval(() => {
-    if (!queueNow().playing) return;
-    if (room.jam) steer();
-    tellLength();
-    if (!document.hidden && deck.preview === null) showTime(playhead());
-  }, 250);
   document.addEventListener('visibilitychange', async () => {
     if (document.hidden || !room.jam) return;
     await syncClock(3).catch(() => {});

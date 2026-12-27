@@ -2,7 +2,11 @@
 /// the moment they do not. The tunnel ends with this program.
 namespace sanguine
 
+/// How long to listen to cloudflared before looking whether the link is still wanted.
 const POLL_NS: u64 = 400000000
+/// How long to rest before looking whether somebody wants a link.
+const REST_NS: i64 = 1000000000
+const CLOUDFLARED: [str; 2] = [r"C:\Program Files (x86)\cloudflared\cloudflared.exe", r"C:\Program Files\cloudflared\cloudflared.exe"]
 
 /// The public address in `log`, once cloudflared has printed it.
 pub fn tunnel_address(log: str) -> str {
@@ -31,25 +35,30 @@ fn tend_tunnel(share: Shared<Mutex<Share>>, port: u16) needs { std.sys.Process, 
                 x.wanted = false
             })
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS.to_i64() })
+        std.sys.Clock.sleep(std.time.Duration { ns: REST_NS })
     }
 }
 
 /// Runs one tunnel until it is no longer wanted or dies. Answers what went wrong, if anything.
 /// `own_group` ties cloudflared to this program, so it dies with it even when that is killed.
 fn run_tunnel(share: Shared<Mutex<Share>>, port: u16) -> str needs { std.sys.Process, std.sys.Fs } {
-    let usual: bool = std.sys.Fs.exists(CLOUDFLARED) ?? false
-    let c: std.sys.Command = std.sys.command(if usual { CLOUDFLARED } else { "cloudflared" })
+    let program: str = "cloudflared"
+    for usual in CLOUDFLARED { if std.sys.Fs.exists(usual) ?? false { program = usual.clone() } }
+    let c: std.sys.Command = std.sys.command(program)
     c.args = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:$port"]
     try {
         let child: std.sys.IoChild = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: false })?
         let log: std.bytes.Bytes = std.bytes.Bytes.new()
         let alive: bool = true
+        let open: bool = false
         while alive && wants(share) {
             alive = read_log(mut child, mut log)
-            let found: str = tunnel_address(std.text.from_utf8_lossy(log))
-            if !found.is_empty() { Shared.with_mutex(share, { mut x => x.url = found.clone() }) }
-            if log.len() > 16384 { log.clear() }
+            let found: str = if open { "" } else { tunnel_address(std.text.from_utf8_lossy(log)) }
+            if !found.is_empty() {
+                open = true
+                Shared.with_mutex(share, { mut x => x.url = found.clone() })
+            }
+            if open || log.len() > 16384 { log.clear() }
         }
         child.abort()
         if alive { "" } else { "The link closed. Check your internet connection and try again." }

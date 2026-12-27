@@ -18,7 +18,9 @@ const firstText = (thing, keys) => keys.map((key) => thing[key]).find((value) =>
 const nameFrom = (file) => file.replace(/^.*[\\/]/, '').replace(/\.\w+$/, '').replace(/_+/g, ' ').trim() || 'Playlist';
 
 /* Names no longer than Sanguine keeps, whatever a file holds. */
-const trimSong = ({ title, artist, want }) => ({ title: title.slice(0, WORDS_LIMIT).toWellFormed(), artist: artist.slice(0, WORDS_LIMIT).toWellFormed(), want });
+/* A sign made of two halves may lose one at the cut. */
+const cutText = (text) => text.slice(0, WORDS_LIMIT).replace(/\p{Surrogate}/gu, '\uFFFD');
+const trimSong = ({ title, artist, want }) => ({ title: cutText(title), artist: cutText(artist), want });
 
 /* A file Spotify only knew from this computer is written as spotify:local:Artist:Album:Title:Seconds. */
 function localSong(uri) {
@@ -109,7 +111,7 @@ function listsIn(name, raw) {
   const read = /^\s*[[{]/.test(text) || /\.json$/i.test(name) ? listsInJson : /\.(?:csv|tsv)$/i.test(name) ? listsInTable : listsInLines;
   const lists = read(name, text).filter((list) => list.songs.length);
   if (!lists.length) throw new Error(NO_SONGS);
-  return lists.map((list) => ({ name: list.name.slice(0, WORDS_LIMIT).toWellFormed(), songs: list.songs.map(trimSong) }));
+  return lists.map((list) => ({ name: cutText(list.name), songs: list.songs.map(trimSong) }));
 }
 
 /* Ends a stream that brings more than `limit` allows, because a ZIP can say anything about its sizes. */

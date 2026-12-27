@@ -5,6 +5,7 @@ test "names, types and ids" {
     assert stem_of("/m/.hidden") == ".hidden"
     assert audio_type("A.FLAC") == "audio/flac"
     assert audio_type("cover.jpg") == ""
+    assert audio_type("a.aac") == "audio/aac"
     assert track_id("a", "k").len() == 16
     assert track_id("a", "k") == track_id("a", "k")
     assert track_id("a", "k") != track_id("a", "other")
@@ -22,7 +23,30 @@ test "a scan finds music in subfolders, reuses known files and ends" {
         assert !s.active && s.found.len() == 2
         let l: Library = Library.of(s.found.clone())
         assert l.find(track_id(std.path.join("/music", "Ada - One.mp3"), "k")) is .Some(_)
-        assert l.views().len() == 2
+        assert std.bytes.Bytes.into_str_lossy(l.rows()).contains(",\"One\",\"Ada\",\"\",0]")
+    }
+}
+
+test "songs on a drive that is not there are kept, and those in a folder that was taken out are not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music")?
+        std.sys.Fs.write("/music/One.mp3", b"x")?
+        let far: Track = Track { id: "f", path: "/usb/Far.mp3", title: "Far" }
+        let gone: Track = Track { id: "g", path: "/old/Gone.mp3", title: "Gone" }
+        let s: Scan = Scan.begin(["/music", "/usb"], "k")
+        while !s.step(Library.of([far.clone(), gone.clone()])) {}
+        assert [t.title.clone() for t in s.found] == ["One", "Far"] || [t.title.clone() for t in s.found] == ["Far", "One"]
+        assert s.shut.is_empty() && s.seen.len() == 0
+    }
+}
+
+test "a library is sorted by artist, album and place, whatever the capitals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        for name in ["bo - 2.mp3", "Ada - 9.mp3", "ada - 1.mp3", "Bo - 1.mp3"] { std.sys.Fs.write("/m/$name", b"x")? }
+        let s: Scan = Scan.begin(["/m"], "k")
+        while !s.step(Library {}) {}
+        assert [std.text.lower(t.artist) for t in s.found] == ["ada", "ada", "bo", "bo"]
     }
 }
 

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const code = ['catalogs', 'more'].map((name) => readFileSync(new URL(`../web/js/${name}.js`, import.meta.url), 'utf8')).join('\n');
+const code = ['core', 'catalogs', 'more'].map((name) => readFileSync(new URL(`../web/js/${name}.js`, import.meta.url), 'utf8')).join('\n');
 const page = (fetch) => vm.runInNewContext(`${code};({ readLink, youtubeSong, duckSearch })`, { URL, AbortSignal, fetch });
 const { readLink, duckSearch } = page();
 const kindOf = (text) => { const link = readLink(text); return link && { ...link }; };

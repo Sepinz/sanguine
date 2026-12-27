@@ -7,22 +7,17 @@ function mayDrive() { return !room.jam || room.me.host || room.jam.open; }
 
 const lengthText = (item) => (isLive(item) ? 'Live' : item.dur ? clockText(item.dur) : '');
 
-function queueRow(item) {
+/* A few new songs slide in. A whole new queue is simply there. */
+const SLIDE_MOST = 3;
+
+/* The list itself hears what is pressed, so a row needs no listeners of its own. */
+function queueRow(item, slides) {
   const by = room.jam ? `Added by ${item.by}` : '';
-  const pick = el('button', { type: 'button', className: 'pick', title: 'Play now. Alt and the arrow keys move it.' },
-    el('b', { textContent: item.title }), el('span', { textContent: [item.artist, by].filter(Boolean).join(' · ') }));
-  pick.addEventListener('click', () => act('jump', { uid: item.uid }));
-  pick.addEventListener('keydown', (e) => {
-    const step = e.altKey ? { ArrowUp: -1, ArrowDown: 1 }[e.key] : 0;
-    if (!step) return;
-    e.preventDefault();
-    moveSong(item.uid, step);
-  });
-  const row = el('li', { className: 'row', draggable: true }, pick,
-    el('span', { className: 'dur', textContent: lengthText(item) }));
-  const drop = el('button', { type: 'button', className: 'act', textContent: '×', ariaLabel: `Remove ${item.title}` });
-  drop.addEventListener('click', () => act('remove', { uid: item.uid }));
-  row.append(drop);
+  const row = el('li', { className: slides ? 'row new' : 'row', draggable: true },
+    el('button', { type: 'button', className: 'pick', title: 'Play now. Alt and the arrow keys move it.' },
+      el('b', { textContent: item.title }), el('span', { textContent: [item.artist, by].filter(Boolean).join(' · ') })),
+    el('span', { className: 'dur', textContent: lengthText(item) }),
+    el('button', { type: 'button', className: 'act', textContent: '×', ariaLabel: `Remove ${item.title}` }));
   row.dataset.uid = item.uid;
   return row;
 }
@@ -48,12 +43,12 @@ function showQueue() {
   }
   const list = $('queue');
   const at = items.findIndex((item) => item.uid === cur);
+  const slides = wanted.size - queueRows.size <= SLIDE_MOST;
   items.forEach((item, i) => {
     const id = queueId(item.uid);
-    if (!queueRows.has(id)) queueRows.set(id, queueRow(item));
+    if (!queueRows.has(id)) queueRows.set(id, queueRow(item, slides));
     const row = queueRows.get(id);
-    const length = row.querySelector('.dur');
-    if (length.textContent !== lengthText(item)) length.textContent = lengthText(item);
+    setText(row.children[1], lengthText(item));
     row.classList.toggle('current', i === at);
     row.classList.toggle('played', i < at);
     if (item.uid === cur) row.setAttribute('aria-current', 'true');
@@ -66,8 +61,13 @@ function showQueue() {
   $('clear').hidden = items.length < 2 || !mayDrive();
 }
 
+let shownPeople = '';
 function showPeople() {
   const members = room.jam?.members ?? [];
+  const now = JSON.stringify([room.jam?.code, room.me.host, room.me.num, room.me.name, members]);
+  if (now === shownPeople) return;
+  shownPeople = now;
+  showBeads();
   $('people').replaceChildren(...members.map((m) => el('li', { className: m.num === room.me.num ? 'me' : '', textContent: m.num === room.me.num ? `${m.name} (you)` : m.name })));
   $('people').hidden = !room.jam;
   $('jamButton').textContent = room.jam ? `Jam ${room.jam.code}` : room.me.host ? 'Start a jam' : 'Join a jam';
@@ -76,14 +76,25 @@ function showPeople() {
 function wireQueue() {
   let held = 0;
   const list = $('queue');
+  const uidAt = (e) => Number(e.target.closest?.('.row')?.dataset.uid ?? 0);
+  list.addEventListener('click', (e) => {
+    const button = e.target.closest('button');
+    if (button) act(button.className === 'act' ? 'remove' : 'jump', { uid: uidAt(e) });
+  });
+  list.addEventListener('keydown', (e) => {
+    const step = e.altKey ? { ArrowUp: -1, ArrowDown: 1 }[e.key] : 0;
+    if (!step) return;
+    e.preventDefault();
+    moveSong(uidAt(e), step);
+  });
   list.addEventListener('dragstart', (e) => {
-    held = Number(e.target.closest?.('.row')?.dataset.uid ?? 0);
+    held = uidAt(e);
     e.dataTransfer.effectAllowed = 'move';
   });
   list.addEventListener('dragover', (e) => { if (held) e.preventDefault(); });
   list.addEventListener('drop', (e) => {
     e.preventDefault();
-    const over = Number(e.target.closest('.row')?.dataset.uid ?? 0);
+    const over = uidAt(e);
     if (held && over && held !== over) act('move', { uid: held, to: placeOf(over) });
     held = 0;
   });

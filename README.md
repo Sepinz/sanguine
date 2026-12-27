@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Sepinz/sanguine/releases/latest"><img src="docs/badge-download.svg" alt="Download, 1.7 MB"></a>
+  <a href="https://github.com/Sepinz/sanguine/releases/latest"><img src="docs/badge-download.svg" alt="Download, 1.0 MB"></a>
   <a href="#get-started"><img src="docs/badge-windows.svg" alt="Windows 10 and 11"></a>
   <a href="https://github.com/anomalyco/blood"><img src="docs/badge-server.svg" alt="Server written in Blood"></a>
   <a href="#build-it-yourself"><img src="docs/badge-page.svg" alt="Page written in plain JavaScript"></a>
@@ -19,7 +19,7 @@
 
 Sanguine plays the music on your computer and songs from free catalogs around the web. Start a jam, send the link, and everyone hears the same second of the same song.
 
-It is one 1.7 MB program that uses about 11 MB of memory, and the player opens in the browser you already have. No account and no installer.
+It is one 1.0 MB program that uses about 11 MB of memory, and the player opens in the browser you already have. No account and no installer.
 
 ![Sanguine playing a song in a jam with four people: the record on the left, the library and the shared queue on the right](docs/jam.webp)
 

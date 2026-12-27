@@ -7,10 +7,10 @@ const room = { me: { host: false, num: 0, name: '', folders: [], music: '' }, ja
 const queueNow = () => room.jam ?? room.solo;
 const songNow = () => queueNow().items.find((item) => item.uid === queueNow().cur) ?? null;
 
-function soloStep(q, by) {
+function soloStep(q, by, playing = true) {
   const at = q.items.findIndex((item) => item.uid === q.cur) + by;
   const item = q.items[at];
-  return { ...q, cur: item?.uid ?? 0, playing: Boolean(item) };
+  return { ...q, cur: item?.uid ?? 0, playing: playing && Boolean(item) };
 }
 
 /* The same commands the server knows, for listening alone. */
@@ -21,7 +21,7 @@ const soloOps = {
     return q.cur ? { ...q, items, next: q.next + 1 } : { items, cur: added.uid, playing: true, next: q.next + 1 };
   },
   remove(q, { uid }) {
-    const kept = uid === q.cur ? soloStep(q, 1) : q;
+    const kept = uid === q.cur ? soloStep(q, 1, q.playing) : q;
     return { ...kept, items: q.items.filter((item) => item.uid !== uid) };
   },
   play: (q) => (q.cur || !q.items.length ? { ...q, playing: Boolean(q.cur) } : { ...q, cur: q.items[0].uid, playing: true }),
@@ -38,9 +38,17 @@ const soloOps = {
 };
 
 function setSolo(queue) {
+  const old = room.solo;
   room.solo = queue;
-  memory.set('queue', { items: queue.items, cur: queue.cur, next: queue.next });
+  if (queue.items !== old.items || queue.cur !== old.cur) memory.set('queue', { items: queue.items, cur: queue.cur, next: queue.next });
   changed();
+}
+
+/* The queue from the last visit, unless what is stored is damaged. */
+function storedQueue() {
+  const { items, cur, next } = memory.get('queue', {});
+  const whole = Array.isArray(items) && items.every((item) => item?.uid && item.src && item.id) && Number.isInteger(next);
+  return whole ? { ...emptyQueue, items, cur, next } : emptyQueue;
 }
 
 /* Plays `items` from place `at`, replacing the queue. Only for listening alone. */
@@ -54,12 +62,12 @@ function playList(items, at) {
 /* Asks for a change. In a jam everybody hears it, so the server decides. */
 async function act(op, extra = {}) {
   if (!room.jam) {
-    if (op === 'jump' && extra.uid === room.solo.cur) sound.currentTime = 0;
+    if (op === 'jump' && extra.uid === room.solo.cur) moveTo(0);
     setSolo(soloOps[op](room.solo, extra));
     return true;
   }
   try {
-    takeJam(await api('/api/jam/do', { op, ...extra }));
+    takeJam(await api('/api/jam/do', { op, ...extra, q: room.jam.q }));
     return true;
   } catch (e) {
     if (e.status === 410) lostSeat();
@@ -68,13 +76,17 @@ async function act(op, extra = {}) {
   }
 }
 
-/* Answers can cross on the way; an older one must not undo a newer one. */
+/* Answers can cross on the way; an older one must not undo a newer one. The queue is left out of an
+   answer when this page has it already. */
 function takeJam(view) {
-  if (room.jam && room.jam.code === view.code && view.v < room.jam.v) return;
-  const same = room.jam?.code === view.code && room.jam.v === view.v;
-  room.jam = view;
-  if (!same) changed();
+  const old = room.jam?.code === view.code ? room.jam : null;
+  if (old && view.v < old.v) return;
+  if (!view.items && old?.q !== view.q) return;
+  room.jam = { ...view, items: view.items ?? old.items };
+  if (old?.v !== view.v) changed();
 }
+
+const skipSong = () => act('next', { uid: queueNow().cur });
 
 let listening = null;
 async function listenToJam() {
@@ -84,7 +96,8 @@ async function listenToJam() {
   let failures = 0;
   while (room.jam && !mine.signal.aborted) {
     try {
-      const view = await api(`/api/jam/wait?v=${failures ? 0 : room.jam.v}`, undefined, mine.signal);
+      const { v, q } = failures ? { v: 0, q: 0 } : room.jam;
+      const view = await api(`/api/jam/wait?v=${v}&q=${q}`, undefined, mine.signal);
       if (mine.signal.aborted) return;
       if (!view) return endJam('The jam has ended.');
       if (failures) {
@@ -93,6 +106,7 @@ async function listenToJam() {
       }
       failures = 0;
       takeJam(view);
+      if (performance.now() - clockAt > CLOCK_KEEP_MS) syncClock(3).catch(() => { /* the next turn tells */ });
     } catch (e) {
       if (mine.signal.aborted) return;
       if (e.status === 410) return lostSeat();
@@ -110,8 +124,9 @@ async function enterJam(path, body, wanted = () => true) {
     await api('/api/jam/leave', {});
     return;
   }
+  const me = await api('/api/me');
   room.jam = view;
-  room.me = await api('/api/me');
+  room.me = me;
   memory.set('name', body.name);
   changed();
   listenToJam();

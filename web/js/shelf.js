@@ -2,6 +2,8 @@
 
 const PAGE = 80;
 const shelf = { tab: '', tracks: null, likes: [], shown: [], drawn: 0, search: 0, words: {} };
+/* On a small screen the lists are part of the page and scroll with it. The styles say the same. */
+const SMALL_SCREEN = '(max-width: 860px), (max-height: 540px)';
 
 const PROMPTS = {
   library: 'Find in your library',
@@ -44,7 +46,8 @@ function pickSong(item, at) {
   if (item.album) return openAlbum(item);
   if (room.jam) return queueSong(item);
   if (isLive(item)) return playList([item], 0);
-  const songs = shelf.shown.filter((x) => !x.album && !x.heading);
+  /* A station never ends, so nothing would play after it. */
+  const songs = shelf.shown.filter((x) => !x.album && !x.heading && !isLive(x));
   return playList(songs, songs.indexOf(shelf.shown[at]));
 }
 
@@ -80,7 +83,7 @@ const moreWatch = new IntersectionObserver((seen) => {
     target.remove();
     drawMore();
   }
-}, { rootMargin: '600px' });
+}, { rootMargin: '600px', scrollMargin: '600px' });
 
 /* ---- tabs ---- */
 
@@ -108,14 +111,15 @@ async function runTab() {
   if (shelf.tab === 'library') return showLibrary(words);
   if (shelf.tab === 'likes') return showLikes(words);
   if (shelf.tab === 'lists') return readLink(words)?.kind === 'spotify' ? takeSpotifyLink(words) : showLists(words);
+  const found = recall(shelf.tab, words);
+  if (found) return shelf.tab === 'radio' ? showStations(words, found) : showFound(words, found);
   showList([]);
   note(shelf.tab === 'radio' ? 'Tuning…' : 'Looking…');
   try {
     if (shelf.tab === 'radio') {
       const stations = await radioSearch(words);
-      if (!fresh()) return undefined;
-      note(stations.length ? (words ? '' : 'Most listened to right now') : `No station matches “${words}”.`);
-      return showList(stations);
+      keep('radio', words, stations);
+      return fresh() ? showStations(words, stations) : undefined;
     }
     const link = readLink(words);
     if (link) return await openLink(link, fresh);
@@ -126,30 +130,66 @@ async function runTab() {
   return undefined;
 }
 
+/* The last few searches, so that going back to one does not ask every catalog again. */
+const KEEP_SEARCHES = 6;
+const KEEP_MS = 600000;
+const searches = new Map();
+function keep(tab, words, items) {
+  searches.delete(`${tab}/${words}`);
+  searches.set(`${tab}/${words}`, { items, at: performance.now() });
+  if (searches.size > KEEP_SEARCHES) searches.delete(searches.keys().next().value);
+}
+function recall(tab, words) {
+  const kept = searches.get(`${tab}/${words}`);
+  return kept && performance.now() - kept.at < KEEP_MS ? kept.items : null;
+}
+
+function showStations(words, stations) {
+  note(stations.length ? (words ? '' : 'Most listened to right now') : `No station matches “${words}”.`);
+  showList(stations);
+}
+
+function noteFound(words) {
+  if (words) note(shelf.shown.length ? '' : `Nothing in the free catalogs matches “${words}”. `, ...elsewhere(words));
+  else note('Trending on Audius. Everything here is free, with no ads.');
+}
+
+function showFound(words, items) {
+  showList(items);
+  noteFound(words);
+}
+
+/* Shows what the quick catalogs have and adds the slow ones below it as they answer. */
 async function searchFree(words, fresh) {
   if (!words) {
     const songs = await audiusTrending();
-    if (!fresh()) return;
-    note('Trending on Audius. Everything here is free, with no ads.');
-    showList(songs);
+    keep('search', words, songs);
+    if (fresh()) showFound(words, songs);
     return;
   }
   const found = CATALOGS.map(() => null);
   let trouble = null;
-  const asked = CATALOGS.map(async ({ search }, i) => { found[i] = await search(words).catch((e) => { trouble = e; return []; }); });
-  await Promise.race([Promise.all(asked), pause(WAIT_FOR_ALL_MS)]);
+  let begun = false;
+  const asked = CATALOGS.map(async ({ search }, i) => {
+    found[i] = await search(words).catch((e) => { trouble = e; return []; });
+    if (begun && fresh()) showMore(bestOfEach(found, [i]));
+  });
+  await Promise.race([Promise.all(asked), pause(FIRST_LOOK_MS)]);
+  if (fresh()) {
+    begun = true;
+    showList(bestOfEach(found, found.flatMap((songs, i) => (songs ? [i] : []))));
+  }
+  await Promise.all(asked);
+  const all = [...bestOfEach(found, found.map((_, i) => i)), ...restOfEach(found)];
+  if (all.length) keep('search', words, all);
   if (!fresh()) return;
-  const late = found.flatMap((songs, i) => (songs ? [] : [i]));
-  showList(grouped(found, (i) => !late.includes(i)));
-  if (late.length) await Promise.all(asked);
-  if (!fresh()) return;
-  showMore(grouped(found, (i) => late.includes(i)));
-  if (!shelf.shown.length && trouble) throw trouble;
-  note(shelf.shown.length ? '' : `Nothing in the free catalogs matches “${words}”. `, ...elsewhere(words));
+  showMore(restOfEach(found));
+  if (!all.length && trouble) throw trouble;
+  noteFound(words);
 }
 
 /* What a search asks, in the order it is shown. */
-const WAIT_FOR_ALL_MS = 2500;
+const FIRST_LOOK_MS = 900;
 const FIRST_OF_EACH = 8;
 const CATALOGS = [
   { name: 'Audius', search: (words) => audiusSearch(words) },
@@ -159,14 +199,10 @@ const CATALOGS = [
   { name: 'Classical and historic recordings, Wikimedia Commons', search: (words) => commonsSearch(words) },
 ];
 
-/* The best of every catalog first, then what else there is. */
-function grouped(found, wanted) {
-  const part = (from, to, name) => found.flatMap((songs, i) => {
-    const some = wanted(i) ? (songs ?? []).slice(from, to) : [];
-    return some.length ? [{ heading: name(CATALOGS[i].name) }, ...some] : [];
-  });
-  return [...part(0, FIRST_OF_EACH, (name) => name), ...part(FIRST_OF_EACH, undefined, (name) => `More: ${name}`)];
-}
+/* The best of every catalog comes first, then what else there is. */
+const underHeading = (heading, songs) => (songs.length ? [{ heading }, ...songs] : []);
+const bestOfEach = (found, which) => which.flatMap((i) => underHeading(CATALOGS[i].name, found[i].slice(0, FIRST_OF_EACH)));
+const restOfEach = (found) => found.flatMap((songs, i) => underHeading(`More: ${CATALOGS[i].name}`, songs.slice(FIRST_OF_EACH)));
 
 /* Adds to the list on show without moving it. */
 function showMore(items) {
@@ -295,15 +331,26 @@ async function openAlbum(album) {
 
 /* ---- your own files ---- */
 
+/* A name that many songs share is kept once. */
 async function loadLibrary() {
-  const tracks = await api('/api/library');
-  shelf.tracks = tracks.map((t) => ({ src: 'local', id: t.id, title: t.title, artist: t.artist, albumName: t.album, dur: t.dur, hay: `${t.title} ${t.artist} ${t.album}`.toLowerCase() }));
+  const rows = await api('/api/library');
+  const names = new Map();
+  const once = (name) => names.get(name) ?? (names.set(name, name), name);
+  shelf.tracks = rows.map(([id, title, artist, album, dur]) => ({ src: 'local', id, title, artist: once(artist), albumName: once(album), dur }));
 }
 
-const matching = (items, words) => {
-  const parts = words.toLowerCase().split(/\s+/).filter(Boolean);
-  return parts.length ? items.filter((x) => parts.every((p) => (x.hay ?? `${x.title} ${x.artist}`.toLowerCase()).includes(p))) : items;
-};
+/* What a list is searched by. It is made at the first letter and forgotten when the field is empty, as
+   for a big library it is as big as the names themselves. */
+let folded = { items: null, texts: [] };
+function matching(items, words) {
+  const parts = fold(words).split(/\s+/).filter(Boolean);
+  if (!parts.length) {
+    folded = { items: null, texts: [] };
+    return items;
+  }
+  if (folded.items !== items) folded = { items, texts: items.map((x) => fold(`${x.title} ${x.artist} ${x.albumName ?? ''}`)) };
+  return items.filter((_, i) => parts.every((part) => folded.texts[i].includes(part)));
+}
 
 function showLibrary(words) {
   const tracks = shelf.tracks ?? [];
@@ -399,9 +446,13 @@ function wireShelf() {
     if (!e.target.dataset.tab) return;
     if (e.target.dataset.tab === 'lists' && shelf.tab === 'lists') closeList();
     else openTab(e.target.dataset.tab);
-    if (matchMedia('(max-width: 860px)').matches) $('find').scrollIntoView({ block: 'start' });
+    if (matchMedia(SMALL_SCREEN).matches) $('find').scrollIntoView({ block: 'start' });
   });
-  $('find').addEventListener('submit', (e) => { e.preventDefault(); runTab(); });
+  $('find').addEventListener('submit', (e) => {
+    e.preventDefault();
+    searches.delete(`${shelf.tab}/${$('query').value.trim()}`);
+    runTab();
+  });
   $('query').addEventListener('input', () => {
     if (AT_HAND.includes(shelf.tab) || !$('query').value) runTab();
   });

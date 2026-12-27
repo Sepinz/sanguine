@@ -18,18 +18,6 @@ pub struct Track {
     pub mtime: i64 = 0,
     pub art_at: u64 = 0,
     pub art_len: u64 = 0,
-    pub art_mime: str = "",
-}
-
-/// A track as the page sees it, without where it lies on disk.
-@derive(std.Json)
-pub struct TrackView {
-    pub id: str,
-    pub title: str,
-    pub artist: str,
-    pub album: str,
-    pub dur: u64,
-    pub art: bool,
 }
 
 pub struct Library {
@@ -43,6 +31,8 @@ pub struct Scan {
     pub files: Vec<str> = [],
     pub found: Vec<Track> = [],
     pub seen: Set<str> = Set.new(),
+    /// Folders that could not be opened, such as those of a drive that is not plugged in.
+    pub shut: Vec<str> = [],
     pub total: u64 = 0,
     pub active: bool = false,
 }
@@ -61,11 +51,27 @@ pub fn Library.find(l: Library, id: str) -> Option<Track> {
     l.tracks.get_cloned(i)
 }
 
-pub fn Library.views(l: Library) -> Vec<TrackView> {
-    [TrackView {
-        id: t.id.clone(), title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(),
-        dur: t.dur, art: t.art_len > 0,
-    } for t in l.tracks]
+/// The library as the page gets it: a row for each song, `[id, title, artist, album, length]`, without
+/// where it lies on disk. It is written straight into one buffer, so a big library is not copied first.
+pub fn Library.rows(l: Library) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(l.tracks.len() * 112 + 2)
+    out.push_byte(91u8)
+    for i in 0..l.tracks.len() {
+        if i > 0 { out.push_byte(44u8) }
+        out.push_byte(91u8)
+        std.json.push_str(mut out, l.tracks[i].id)
+        out.push_byte(44u8)
+        std.json.push_str(mut out, l.tracks[i].title)
+        out.push_byte(44u8)
+        std.json.push_str(mut out, l.tracks[i].artist)
+        out.push_byte(44u8)
+        std.json.push_str(mut out, l.tracks[i].album)
+        out.push_byte(44u8)
+        out.push_u64(l.tracks[i].dur)
+        out.push_byte(93u8)
+    }
+    out.push_byte(93u8)
+    out
 }
 
 /// The kind of audio a file name promises, or nothing when it is not one browsers play.
@@ -73,7 +79,8 @@ pub fn audio_type(path: str) -> str {
     let low: str = std.text.ascii_lower_str(path)
     if low.ends_with(".mp3") { return "audio/mpeg" }
     if low.ends_with(".flac") { return "audio/flac" }
-    if low.ends_with(".m4a") || low.ends_with(".aac") || low.ends_with(".mp4") { return "audio/mp4" }
+    if low.ends_with(".m4a") || low.ends_with(".mp4") { return "audio/mp4" }
+    if low.ends_with(".aac") { return "audio/aac" }
     if low.ends_with(".ogg") || low.ends_with(".oga") || low.ends_with(".opus") { return "audio/ogg" }
     if low.ends_with(".wav") { return "audio/wav" }
     ""
@@ -127,29 +134,66 @@ pub fn Scan.step(mut s: Scan, old: Library) -> bool needs { std.sys.Fs } {
         if read_track(path, s.key, old) is .Some(t) { s.found.push(t) }
     }
     if s.files.len() > 0 { return false }
-    s.found.sort_by({ a, b => track_order(a, b) })
+    keep_shut(mut s, old)
+    s.found = in_order(std.mem.take(mut s.found))
     s.active = false
+    s.seen = Set.new()
     true
 }
 
-priv fn track_order(a: Track, b: Track) -> Ordering {
-    let by_artist: Ordering = std.text.lower(a.artist).cmp(std.text.lower(b.artist))
-    if by_artist != .Equal { return by_artist }
-    let by_album: Ordering = std.text.lower(a.album).cmp(std.text.lower(b.album))
-    if by_album != .Equal { return by_album }
-    a.path.cmp(b.path)
+/// Songs in folders that could not be opened are still known, so unplugging a drive forgets nothing.
+priv fn keep_shut(mut s: Scan, old: Library) {
+    let shut: Vec<str> = std.mem.take(mut s.shut)
+    if shut.is_empty() { return }
+    let have: Set<str> = Set.new()
+    for t in s.found { have.insert(t.id.clone()) }
+    for t in old.tracks {
+        if shut.any({ dir => is_inside(t.path, dir) }) && !have.contains(t.id) { s.found.push(t.clone()) }
+    }
 }
+
+priv fn is_inside(path: str, dir: str) -> bool {
+    if !path.starts_with(dir) || path.len() == dir.len() { return false }
+    let next: u8 = path.byte(dir.len())
+    next == 47u8 || next == 92u8 || dir.ends_with("\\") || dir.ends_with("/")
+}
+
+priv struct Placed { priv key: str, priv track: Track }
+
+/// By artist, then album, then place in the folder. The names are made lowercase once for each song and
+/// not once for each comparison.
+priv fn in_order(move tracks: Vec<Track>) -> Vec<Track> {
+    let placed: Vec<Placed> = Vec.with_capacity<Placed>(tracks.len())
+    for t in move tracks {
+        let names: str = std.text.lower("${t.artist}\t${t.album}")
+        placed.push(Placed { key: "$names\t${t.path}", track: t })
+    }
+    placed.sort_by({ a, b => a.key.cmp(b.key) })
+    let out: Vec<Track> = Vec.with_capacity<Track>(placed.len())
+    for p in move placed {
+        let Placed { track, .. } = move p
+        out.push(move track)
+    }
+    out
+}
+
+/// Windows does not tell capitals apart in the names of folders.
+pub fn folder_key(dir: str) -> str { if dir.contains("\\") { std.text.lower(dir) } else { dir.clone() } }
 
 /// Adds the music and the folders inside `dir`. Links are left alone, so a loop of links ends.
 priv fn list_folder(mut s: Scan, dir: str) needs { std.sys.Fs } {
-    if !s.seen.insert(dir.clone()) { return }
+    if !s.seen.insert(folder_key(dir)) { return }
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(dir)?
     } catch {
-        std.sys.IoError { .. } => [],
+        std.sys.IoError { .. } => {
+            s.shut.push(dir.clone())
+            []
+        },
     }
     for e in entries {
-        if e.hidden || e.name.starts_with(".") { continue }
+        // Macs leave files that start like this beside the real ones.
+        if e.hidden || e.name.starts_with("._") { continue }
         let path: str = std.path.join(dir, e.name)
         if e.kind == .Dir {
             s.dirs.push(path)
@@ -166,7 +210,8 @@ priv fn read_track(path: str, key: str, old: Library) -> Option<Track> needs { s
         let st: std.sys.Stat = std.sys.Fs.stat(path)?
         let id: str = track_id(path, key)
         if old.find(id) is .Some(known) {
-            if known.size == st.len && known.mtime == st.modified.ns { return .Some(known) }
+            // Files without a length are read again, for a newer version may know how.
+            if known.dur > 0 && known.size == st.len && known.mtime == st.modified.ns { return .Some(known) }
         }
         let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -175,7 +220,6 @@ priv fn read_track(path: str, key: str, old: Library) -> Option<Track> needs { s
         .Some(Track {
             id, path: path.clone(), title: t.title.clone(), artist: t.artist.clone(), album: t.album.clone(),
             dur: t.dur, size: st.len, mtime: st.modified.ns, art_at: t.art_at, art_len: t.art_len,
-            art_mime: t.art_mime.clone(),
         })
     } catch {
         std.sys.IoError { .. } => .None,

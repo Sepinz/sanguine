@@ -11,13 +11,14 @@ fn answer_lists(mut s: State, req: http.Request) -> http.Response needs { std.sy
     let id: u32 = req.route_id
     if id == R_KEYS { return http.Response.json(200, Keys { youtube: s.settings.youtube.clone(), spotify: s.settings.spotify.clone(), jamendo: s.settings.jamendo.clone() }) }
     if id == R_KEYS_SET { return set_keys(mut s, req) }
-    if id == R_LISTS { return http.Response.json(200, [p.view() for p in s.lists]) }
+    if id == R_LISTS { return http.Response.json(200, s.lists) }
     if id == R_LIST_NEW { return new_list(mut s, req) }
     if id != R_LIST && id != R_LIST_DO { return http.Response.status(404) }
     let name: str = req.param(0) ?? ""
     let .Some(at) = list_at(s, name) else { return problem(404, "That playlist is gone.") }
-    if id == R_LIST { return http.Response.json(200, s.lists[at]) }
-    change_list(mut s, req, at)
+    if id == R_LIST_DO { return change_list(mut s, req, at) }
+    let .Some(p) = read_list(s.home, name) else { return problem(500, "Could not read the playlist's file.") }
+    http.Response.json(200, p)
 }
 
 fn list_at(s: State, id: str) -> Option<u64> {
@@ -50,7 +51,7 @@ fn new_list(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs
     let p: Playlist = Playlist { id, name, from: c.from.clone(), made: now_ms() }
     let view: PlaylistView = p.view()
     if (try save_list(s.home, p)).is_err() { return problem(500, "Could not save to disk.") }
-    s.lists.insert(0, move p) ?? ()
+    s.lists.insert(0, view.clone()) ?? ()
     http.Response.json(200, view)
 }
 
@@ -62,8 +63,13 @@ fn change_list(mut s: State, req: http.Request, at: u64) -> http.Response needs 
         s.lists.retain({ p => p.id != id })
         return http.Response.no_content()
     }
-    match s.lists[at].apply(c) {
-        .Done => saved(try save_list(s.home, s.lists[at]), http.Response.json(200, s.lists[at].view())),
+    let .Some(p) = read_list(s.home, s.lists[at].id) else { return problem(500, "Could not read the playlist's file.") }
+    match p.apply(c) {
+        .Done => {
+            if (try save_list(s.home, p)).is_err() { return problem(500, "Could not save to disk.") }
+            s.lists[at] = p.view()
+            http.Response.json(200, s.lists[at])
+        },
         .Full => problem(409, "A playlist holds at most $MAX_SONGS songs."),
         _ => problem(400, "That did not fit the playlist."),
     }

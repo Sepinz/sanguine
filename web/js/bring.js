@@ -139,6 +139,7 @@ function jamendoSheet() {
       const text = key.value.trim();
       await jamendoAsk('limit=1', text);
       lists.keys = await api('/api/keys', { jamendo: text });
+      searches.clear();
       closeSheet();
       runTab();
     })));

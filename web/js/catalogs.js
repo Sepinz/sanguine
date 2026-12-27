@@ -32,7 +32,7 @@ function audiusArt(t, size) {
   const first = secureUrl(t.artwork?.[size]);
   if (!first) return [];
   const { pathname } = new URL(first);
-  const mirrors = (t.artwork.mirrors ?? []).filter((m) => secureUrl(m) && URL.canParse(m));
+  const mirrors = (t.artwork.mirrors ?? []).filter((m) => secureUrl(m) && asUrl(m));
   return [first, ...mirrors.map((m) => new URL(pathname, m).href)].slice(0, 4);
 }
 
@@ -173,7 +173,7 @@ function videoId(url) {
 function fromDuck(url) {
   if (url.protocol === 'duck:') return `${YOUTUBE}/watch?v=${url.pathname.split('/').pop()}`;
   const chosen = bareHost(url) === 'duckduckgo.com' ? url.searchParams.get('iai') : null;
-  return chosen && URL.canParse(chosen) ? chosen : null;
+  return chosen && asUrl(chosen);
 }
 
 /* The playlist a Spotify link or address is about, or nothing. */
@@ -184,9 +184,9 @@ function spotifyListId(url) {
 
 /* What a pasted link points at, or nothing when the text is not a link. */
 function readLink(text) {
-  if (!URL.canParse(text)) return null;
-  const pasted = new URL(text);
-  const url = new URL(fromDuck(pasted) ?? pasted);
+  const pasted = asUrl(text);
+  if (!pasted) return null;
+  const url = asUrl(fromDuck(pasted)) ?? pasted;
   const list = spotifyListId(url);
   if (list) return { kind: 'spotify', id: list };
   if (!/^https?:$/.test(url.protocol)) return null;

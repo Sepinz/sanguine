@@ -59,9 +59,12 @@ pub fn load_index(home: str) -> Library needs { std.sys.Fs } {
     Library.of(move tracks)
 }
 
-pub fn save_index(home: str, l: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let ix: Index = Index { tracks: l.tracks.clone() }
-    std.sys.Fs.write_atomic(std.path.join(home, "library.json"), std.json.encode(ix))?
+pub fn save_index(home: str, mut l: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ix: Index = Index { tracks: std.mem.take(mut l.tracks) }
+    let text: str = std.json.encode(ix)
+    let Index { tracks } = move ix
+    l.tracks = move tracks
+    std.sys.Fs.write_atomic(std.path.join(home, "library.json"), text)?
 }
 
 /// Likes `it`, or takes the like back when it was liked. Answers whether it is liked now.

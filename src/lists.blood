@@ -34,7 +34,7 @@ pub struct Playlist {
 }
 
 @derive(std.Json)
-pub struct PlaylistView { pub id: str, pub name: str, pub from: str, pub songs: u64, pub found: u64 }
+pub struct PlaylistView { pub id: str, pub name: str, pub from: str, pub songs: u64, pub found: u64, pub made: u64 }
 
 /// One request to change a playlist. `op` picks which of the other fields count.
 @derive(std.Json)
@@ -48,7 +48,7 @@ pub struct ListCommand {
 pub fn Playlist.view(p: Playlist) -> PlaylistView {
     let found: u64 = 0
     for s in p.songs { if !s.src.is_empty() { found += 1 } }
-    PlaylistView { id: p.id.clone(), name: p.name.clone(), from: p.from.clone(), songs: p.songs.len(), found }
+    PlaylistView { id: p.id.clone(), name: p.name.clone(), from: p.from.clone(), songs: p.songs.len(), found, made: p.made }
 }
 
 /// Whether `link` is the page of a playlist on Spotify and nothing else, since it is shown as a link.
@@ -121,20 +121,26 @@ priv fn place_songs(mut p: Playlist, songs: Vec<Wish>) -> Verdict {
 
 priv fn list_file(home: str, id: str) -> str { std.path.join(std.path.join(home, "lists"), "$id.json") }
 
-/// All playlists, newest first. A file that cannot be read is left where it is and passed over.
-pub fn load_lists(home: str) -> Vec<Playlist> needs { std.sys.Fs } {
+/// One playlist from its file, or nothing when that cannot be read.
+pub fn read_list(home: str, id: str) -> Option<Playlist> needs { std.sys.Fs } {
+    try {
+        let p: Playlist = std.json.decode<Playlist>(std.sys.Fs.read_text(list_file(home, id))?)?
+        .Some(Playlist { id: id.clone(), ..p })
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+/// What is known of all playlists, newest first. Their songs stay on disk until somebody asks. A file
+/// that cannot be read is left where it is and passed over.
+pub fn load_lists(home: str) -> Vec<PlaylistView> needs { std.sys.Fs } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(std.path.join(home, "lists"))? } catch { std.sys.IoError { .. } => [] }
-    let out: Vec<Playlist> = []
+    let out: Vec<PlaylistView> = []
     for e in entries {
         if !e.name.ends_with(".json") { continue }
         let id: str = stem_of(e.name)
         if !letters_only(id) { continue }
-        let read: Option<Playlist> = try {
-            .Some(std.json.decode<Playlist>(std.sys.Fs.read_text(list_file(home, id))?)?)
-        } catch {
-            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
-        }
-        if read is .Some(p) { out.push(Playlist { id, ..p }) }
+        if read_list(home, id) is .Some(p) { out.push(p.view()) }
     }
     out.sort_by({ a, b => b.made.cmp(a.made) })
     out

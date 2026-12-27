@@ -62,6 +62,8 @@ pub fn find_bytes(b: [u8], from: u64, needle: [u8]) -> Option<u64> {
 
 /// `s` trimmed, without control characters, and cut to `max` bytes on a character boundary.
 pub fn clean(s: str, max: u64) -> str {
+    let raw: [u8] = s
+    if raw.len() <= max && !raw.any({ c => c < 32u8 || c == 127u8 }) { return s.trim() }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     for c in s.chars() {
         if c < 32u32 || c == 127u32 { continue }

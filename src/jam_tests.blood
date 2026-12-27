@@ -17,7 +17,7 @@ test "the first song starts for everyone with a head start" {
     assert j.apply(2, song("a", 60000), 5000) == .Done
     assert j.playing && j.at == 5000 + LEAD_MS && j.pos == 0
     assert j.playhead(5000 + LEAD_MS + 1500) == 1500
-    assert j.view(5000).items[0].by == "Bo"
+    assert (j.view(5000, 0).items ?? [])[0].by == "Bo"
 }
 
 test "pause keeps the place and play resumes from it" {
@@ -136,4 +136,56 @@ test "moving and jumping keep the queue whole" {
     assert j.items[0].uid == last && j.items.len() == 3
     assert j.apply(1, Command { op: "jump", uid: last }, 50) == .Done
     assert j.cur == last
+}
+
+test "the queue is only sent to who does not have it" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 60000), 0)
+    let known: u64 = j.q
+    assert j.view(0, known).items is .None
+    assert j.view(0, 0).items is .Some(_)
+    assert j.apply(1, Command { op: "pause" }, 900) == .Done
+    assert j.q == known
+    assert j.apply(1, song("b", 60000), 900) == .Done
+    assert j.view(900, known).items is .Some(_)
+}
+
+test "a song two people skip at once is skipped once" {
+    let j: Jam = two_people()
+    for id in ["a", "b", "c"] { let _ = j.apply(1, song(id, 60000), 0) }
+    let first: u64 = j.cur
+    assert j.apply(1, Command { op: "next", uid: first }, 5000) == .Done
+    assert j.apply(2, Command { op: "next", uid: first }, 5010) == .Done
+    assert j.cur == j.items[1].uid
+    assert j.apply(1, Command { op: "next" }, 6000) == .Done
+    assert j.cur == j.items[2].uid
+}
+
+test "taking out the current song does not start a paused jam" {
+    let j: Jam = two_people()
+    for id in ["a", "b"] { let _ = j.apply(1, song(id, 60000), 0) }
+    let _ = j.apply(1, Command { op: "pause" }, 5000)
+    assert j.apply(1, Command { op: "remove", uid: j.cur }, 6000) == .Done
+    assert j.cur == j.items[0].uid && !j.playing && j.playhead(99999) == 0
+    let _ = j.apply(1, Command { op: "play" }, 7000)
+    assert j.apply(1, Command { op: "remove", uid: j.cur }, 8000) == .Done
+    assert j.cur == 0 && !j.playing
+}
+
+test "nobody seeks past the end of a song" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 60000), 0)
+    assert j.apply(1, Command { op: "seek", pos: 999999 }, 1000) == .Done
+    assert j.pos == 60000
+}
+
+test "a host who sits down again leaves one seat" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("v", 0), 1000)
+    let _ = j.join("again", "Ada", true, 60000)
+    assert j.apply(2, Command { op: "ended", uid: j.cur }, 60000) == .Refused
+    j.sweep(60000)
+    assert j.members.len() == 1 && j.members[0].name == "Ada 2"
+    j.sweep(999999)
+    assert j.members.len() == 1
 }

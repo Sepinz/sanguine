@@ -75,6 +75,58 @@ test "MP3 length comes from the bit rate" {
     assert mp3_length(b"nothing here", 160000) == 0
 }
 
+test "an MP3 with a VBRI header tells its frames, and plain AAC tells nothing" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(b"\xff\xfb\x90\x00")
+    for _i in 0..32 { b.push_byte(0u8) }
+    b.push_bytes(b"VBRI\x00\x01\x00\x00\x00\x00")
+    b.push_u32_be(999999u32)
+    b.push_u32_be(1000u32)
+    assert mp3_length(b, 160000) == 26122
+    assert mp3_length(b"\xff\xf1\x50\x80\xff\xfb\x90\x00", 160000) == 0
+}
+
+test "an old MP3 has its names at the very end" {
+    provide { std.sys.MemFs } {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _i in 0..200 { b.push_byte(0u8) }
+        b.push_str("TAG")
+        for name in ["Low Water", "Ada", "Tides"] {
+            b.push_str(name)
+            for _i in name.len()..30 { b.push_byte(0u8) }
+        }
+        for _i in 0..35 { b.push_byte(0u8) }
+        let t: Tags = tags_of(std.bytes.Bytes.into_vec(move b))?
+        assert t.title == "Low Water" && t.artist == "Ada" && t.album == "Tides"
+    }
+}
+
+priv fn ogg_page(mut b: std.bytes.Bytes, samples: u64, body: [u8]) {
+    b.push_bytes(b"OggS\x00\x00")
+    b.push_u32_le(samples.to_u32())
+    for _i in 0..17 { b.push_byte(0u8) }
+    b.push_bytes(body)
+}
+
+test "Ogg files tell their length on the last page" {
+    provide { std.sys.MemFs } {
+        let v: std.bytes.Bytes = std.bytes.Bytes.new()
+        ogg_page(mut v, 0, b"\x01vorbis\x00\x00\x00\x00\x02\x44\xac\x00\x00")
+        ogg_page(mut v, 88200, b"sound")
+        assert tags_of(std.bytes.Bytes.into_vec(move v))?.dur == 2000
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        ogg_page(mut o, 0, b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00")
+        ogg_page(mut o, 144312, b"sound")
+        assert tags_of(std.bytes.Bytes.into_vec(move o))?.dur == 3000
+    }
+}
+
+test "names are trimmed, freed of control characters and cut between characters" {
+    assert clean("  Low Water ", 200) == "Low Water"
+    assert clean("Low\u{0}\nWater", 200) == "LowWater"
+    assert clean("åååå", 5) == "åå"
+}
+
 test "a file name fills missing tags only" {
     let t: Tags = Tags {}
     name_from_file(mut t, "Ada - Low Water")

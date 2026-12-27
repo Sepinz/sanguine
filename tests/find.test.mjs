@@ -1,7 +1,7 @@
 // Where a wanted song is looked for, and in which order. Run with: node --test tests/find.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bare, page } from './page.mjs';
+import { bare, page, soon } from './page.mjs';
 
 const ok = (body) => ({ ok: true, status: 200, json: async () => body });
 const no = (status, reason) => ({ ok: false, status, json: async () => ({ error: { errors: [{ reason }], details: [{ reason }] } }) });
@@ -12,7 +12,7 @@ const video = (id, title, channelTitle, duration, embeddable = true) => ({ id, s
 function finder(answers, tracks = []) {
   const asked = [];
   const fetch = async (url, options) => { asked.push({ url: String(url), options }); return answers(String(url)); };
-  const parts = page(['catalogs', 'match', 'find'], ['findLocal', 'findAudius', 'findYoutube', 'findAll', 'isoLength'], { fetch, shelf: { tracks }, pause: async () => {} });
+  const parts = page(['core', 'catalogs', 'match', 'find'], ['findLocal', 'findAudius', 'findYoutube', 'findAll', 'isoLength'], { fetch, shelf: { tracks }, setTimeout: soon });
   return { ...parts, asked };
 }
 const wish = (n, title, artist, want = 0) => ({ n, title, artist, want, src: '', id: '', dur: 0, tried: '' });

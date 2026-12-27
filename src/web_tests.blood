@@ -117,9 +117,9 @@ test "wrong codes never lock friends out" {
 
 test "one member cannot hold every connection" {
     let s: State = State { home: "", settings: Settings {} }
-    for i in 0..MAX_WAITS { assert hold_wait(mut s, i, 1) }
-    assert !hold_wait(mut s, 90, 1)
-    assert hold_wait(mut s, 91, 2)
+    for i in 0..MAX_WAITS { assert hold_wait(mut s, Held { request: i, num: 1 }) }
+    assert !hold_wait(mut s, Held { request: 90, num: 1 })
+    assert hold_wait(mut s, Held { request: 91, num: 2 })
 }
 
 test "a song belongs to who added it, not to a name, and the queue stays small enough to send" {
@@ -138,20 +138,20 @@ test "a song belongs to who added it, not to a name, and the queue stays small e
     let full: bool = false
     for _i in 0..MAX_ITEMS { if j.apply(1, Command { op: "add", item: .Some(long.clone()) }, 0) == .Full { full = true } }
     assert full
-    assert std.json.encode(j.view(0)).len() < 200000
+    assert std.json.encode(j.view(0, 0)).len() < 200000
 }
 
 test "a waiting page hears of changes, its time limit and the end of its own jam" {
     let j: Jam = Jam { code: "C", v: 7 }
     let s: State = State { home: "", settings: Settings {}, jam: .Some(j), jam_no: 3 }
     let raw: u64 = wait_flight(7, 3, 1000000).raw()
-    assert wait_result(s, raw, 1001000) is .None
-    assert wait_result(s, raw, 1026000) is .Some(_)
-    assert wait_result(s, wait_flight(6, 3, 1000000).raw(), 1001000) is .Some(_)
+    assert wait_result(s, raw, 0, 1001000) is .None
+    assert wait_result(s, raw, 0, 1000000 + WAIT_MS + 1000) is .Some(_)
+    assert wait_result(s, wait_flight(6, 3, 1000000).raw(), 0, 1001000) is .Some(_)
     s.jam_no = 4
-    assert (wait_result(s, raw, 1001000) ?? "") == "null"
+    assert (wait_result(s, raw, 0, 1001000) ?? "") == "null"
     s.jam = .None
-    assert (wait_result(s, raw, 1001000) ?? "") == "null"
+    assert (wait_result(s, raw, 0, 1001000) ?? "") == "null"
 }
 
 test "a tunnel's address is found in its log" {
@@ -192,7 +192,8 @@ test "the host keeps playlists, and nobody else sees or changes them" {
             assert tell(web, "/api/lists/$id", host, "{\"op\":\"dance\"}").status == 400
             assert ask(web, "/api/lists/$id", "").status == 403
             assert ask(web, "/api/lists/$id", host).status == 200
-            assert load_lists("/home")[0].songs[0].title == "Song"
+            assert (read_list("/home", id) ?? Playlist { id: "", name: "" }).songs[0].title == "Song"
+            assert load_lists("/home")[0].songs == 1
             assert tell(web, "/api/lists/$id", host, "{\"op\":\"delete\"}").status == 204
             assert ask(web, "/api/lists/$id", host).status == 404
             assert load_lists("/home").is_empty()
@@ -220,6 +221,49 @@ test "the host's keys are kept, checked, and told to the host alone" {
             assert tell(web, "/api/keys", host, "{\"youtube\":\"\"}").status == 200
             assert load_settings("/home")?.youtube == ""
             assert ask(web, "/spotify?code=x&state=y", "").status == 200
+        }
+    }
+}
+
+test "folders are taken as Windows copies them, and one that is unplugged stays" {
+    assert tidy_folder(r#""C:\Music\My songs""#) == r"C:\Music\My songs"
+    assert tidy_folder(r" C:\Music\ ") == r"C:\Music"
+    assert tidy_folder(r"D:\") == r"D:\"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share {})
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            Shared.with_mutex(state, { mut s => s.settings.folders = ["/usb"] })
+            std.sys.Fs.make_dir_all("/music")?
+            assert tell(web, "/api/folders", host, "{\"folders\":[\"/nowhere\"]}").status == 400
+            assert tell(web, "/api/folders", host, "{\"folders\":[\"/usb\",\"/music/\",\"/music\"]}").status == 200
+            assert load_settings("/home")?.folders == ["/usb", "/music"]
+            assert tell(web, "/api/folders", host, "{\"folders\":[]}").status == 200
+            assert Shared.with_mutex(state, { s => s.lib.tracks.is_empty() })
+            assert load_index("/home").tracks.is_empty() && std.sys.Fs.exists("/home/library.json")?
+        }
+    }
+}
+
+test "a host without a seat is asked to sit down, and an address with extras still opens the page" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share {})
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            assert tell(web, "/api/jam/new", host, "{\"name\":\"Ada\"}").status == 200
+            assert tell(web, "/api/jam/do", host, "{\"op\":\"next\"}").status == 410
+            assert Shared.with_mutex(state, { s => s.jam is .Some(_) })
+            assert ask(web, "/?fbclid=abc", "").status == 200
+            assert tell(web, "/api/jam/leave", host, "{}").status == 204
+            assert Shared.with_mutex(state, { s => s.jam is .None })
         }
     }
 }

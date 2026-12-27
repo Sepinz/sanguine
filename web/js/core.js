@@ -16,15 +16,42 @@ function clockText(ms) {
   return h ? `${h}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
 }
 
-/* Shown again each time, so that it lands above a dialog that opened after it. */
+/* Leaves the page alone when nothing would change. Answers whether it did. */
+function setText(node, text) {
+  if (node.textContent === text) return false;
+  node.textContent = text;
+  return true;
+}
+
+/* An address, or nothing when `text` is not one. */
+function asUrl(text) {
+  try { return new URL(text); } catch { return null; }
+}
+
+/* Letters that stay apart from the plain ones even without their accents. */
+const ODD_LETTERS = { ø: 'o', æ: 'ae', œ: 'oe', ß: 'ss', ł: 'l', đ: 'd', ð: 'd', þ: 'th' };
+/* For searching: small letters without accents, so that "bjork" finds "Björk". */
+function fold(text) {
+  const low = text.toLowerCase();
+  // eslint-disable-next-line no-control-regex
+  if (!/[^\x00-\x7f]/.test(low)) return low;
+  return low.normalize('NFKD').replace(/\p{M}+/gu, '').replace(/[øæœßłđðþ]/g, (letter) => ODD_LETTERS[letter]);
+}
+
+/* Shown again each time, so that it lands above a dialog that opened after it. Older browsers have no
+   popovers and show it in its place on the page. */
 let toastTimer = 0;
 function toast(text) {
   const box = $('toast');
   box.textContent = text;
-  box.hidePopover();
-  box.showPopover();
+  box.hidden = false;
+  box.hidePopover?.();
+  box.showPopover?.();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.hidePopover(), 4200);
+  toastTimer = setTimeout(() => {
+    box.hidePopover?.();
+    box.hidden = true;
+  }, 4200);
 }
 
 /* One request to Sanguine itself. Failures carry the server's own words and the status. */
@@ -46,13 +73,18 @@ async function api(path, body, signal) {
   return data;
 }
 
-/* The host's clock, estimated from the quickest of a few round trips. */
+/* The host's clock, estimated from the quickest of a few round trips. Two clocks drift apart by a few
+   milliseconds a minute, so it is asked for again now and then. */
+const CLOCK_KEEP_MS = 300000;
+const CLOCK_CLOSE_MS = 4;
 let clockOffset = 0;
+let clockAt = -Infinity;
 const serverNow = () => performance.now() + clockOffset;
 async function syncClock(rounds = 6) {
   let best = Infinity;
   let found = clockOffset;
-  for (let i = 0; i < rounds; i++) {
+  clockAt = performance.now();
+  for (let i = 0; i < rounds && best > CLOCK_CLOSE_MS; i++) {
     const from = performance.now();
     const { now } = await api('/api/time');
     const to = performance.now();

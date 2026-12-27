@@ -39,9 +39,9 @@ function startSheet() {
   ], async () => {
     const { items, cur, playing } = room.solo;
     const at = Math.max(0, items.findIndex((item) => item.uid === cur));
-    const pos = isLive(songNow()) ? 0 : Math.round(sound.currentTime * 1000);
+    const pos = isLive(songNow()) ? 0 : Math.round(playhead());
     await enterJam('/api/jam/new', { name: name.value, items: cur ? items.slice(at, at + 100).map(plain) : [], pos, playing });
-    if (online.checked) await api('/api/share', { on: true });
+    if (online.checked) await api('/api/share', { on: true }).catch((e) => toast(e.message));
     jamSheet();
   }));
 }

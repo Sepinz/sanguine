@@ -4,7 +4,7 @@ namespace sanguine
 
 pub const AUDIO_CHUNK: u64 = 524288
 const ART_LIMIT: u64 = 4194304
-const WAIT_MS: u64 = 25000
+const WAIT_MS: u64 = 20000
 /// How many pages of one member may wait for news at once.
 const MAX_WAITS: u64 = 4
 const CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; media-src 'self' https:; connect-src 'self' https://api.audius.co https://archive.org https://de1.api.radio-browser.info https://www.youtube.com https://www.googleapis.com https://api.jamendo.com https://api.openverse.org https://api-v2.hearthis.at https://commons.wikimedia.org https://soundcloud.com https://accounts.spotify.com https://api.spotify.com; frame-src https://www.youtube-nocookie.com https://w.soundcloud.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -46,12 +46,12 @@ pub struct State {
     /// Counts the jams of this run, so a page still waiting on an old one never sees the next.
     pub jam_no: u64 = 0,
     pub held: Vec<Held> = [],
-    pub lists: Vec<Playlist> = [],
+    pub lists: Vec<PlaylistView> = [],
 }
 
-/// A page of member `num` that is waiting for news.
+/// A page of member `num` that is waiting for news, and the queue it has already.
 @derive(Copy)
-pub struct Held { pub request: u64, pub num: u64 }
+pub struct Held { pub request: u64, pub num: u64, pub q: u64 = 0 }
 
 /// The way in from the internet: what the host asked for, and what the tunnel task made of it.
 pub struct Share {
@@ -64,7 +64,7 @@ pub struct Share {
 }
 
 @derive(std.Json)
-struct Me { host: bool, num: u64, name: str, code: str, folders: Vec<str>, music: str }
+struct Me { host: bool, num: u64, name: str, code: str, folders: Vec<str>, music: str, scanning: bool }
 @derive(std.Json)
 struct FoldersIn { folders: Vec<str> }
 @derive(std.Json)
@@ -105,15 +105,17 @@ fn from_page(req: http.Request) -> bool { req.header("x-sanguine") is .Some(_) }
 
 fn member_cookie(token: str) -> str { "sg_me=$token; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax" }
 
-fn page(kind: str, body: str) -> http.Response {
-    http.Response.text(200, body.clone()).with_content_type(kind).with_header("Cache-Control", "no-cache")
+/// A part of the page, packed by build.ps1 the way every browser unpacks by itself. The scripts and
+/// styles carry a mark of their content in their address, so a browser keeps them until they change.
+fn page(kind: str, packed: [u8], keep: bool) -> http.Response {
+    http.Response.bytes(200, packed.to_vec()).with_content_type(kind).with_header("Content-Encoding", "gzip")
+        .with_header("Cache-Control", if keep { "public, max-age=31536000, immutable" } else { "no-cache" })
 }
 
 /// The page itself. The link the program opens carries the host key once and swaps it for a cookie.
 fn home_page(s: State, req: http.Request) -> http.Response {
     let query: str = std.text.from_utf8_lossy(req.query())
-    if query.is_empty() { return page("text/html; charset=utf-8", ASSET_HTML) }
-    let given: str = http.Form.get_cloned(http.Form.parse(query), "k") ?? ""
+    let .Some(given) = http.Form.get_cloned(http.Form.parse(query), "k") else { return page("text/html; charset=utf-8", ASSET_HTML, false) }
     let back: http.Response = http.Response.empty(303).with_header("Location", "/")
     if !same_secret(given, s.settings.key) { return back }
     back.with_header("Set-Cookie", "sg_host=${s.settings.key}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict")
@@ -128,7 +130,16 @@ fn me(s: State, w: Who) -> http.Response {
     }
     let folders: Vec<str> = if w.host { s.settings.folders.clone() } else { [] }
     let music: str = if w.host { s.music.clone() } else { "" }
-    http.Response.json(200, Me { host: w.host, num: w.num, name, code, folders, music })
+    http.Response.json(200, Me { host: w.host, num: w.num, name, code, folders, music, scanning: w.host && s.scan.active })
+}
+
+/// A folder as it was typed or pasted. Windows puts quotes around a copied path, and a slash at the end
+/// says nothing, except after a drive.
+fn tidy_folder(raw: str) -> str {
+    let f: str = raw.trim()
+    if f.len() > 2 && f.starts_with("\"") && f.ends_with("\"") { f = f[1..f.len() - 1].trim() }
+    while f.len() > 3 && (f.ends_with("\\") || f.ends_with("/")) { f = f[0..f.len() - 1].clone() }
+    f
 }
 
 fn set_folders(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs } {
@@ -136,14 +147,19 @@ fn set_folders(mut s: State, req: http.Request) -> http.Response needs { std.sys
     if body.folders.len() > 20 { return problem(400, "Use at most 20 folders.") }
     let good: Vec<str> = []
     for raw in body.folders {
-        let f: str = raw.trim()
-        let is_dir: bool = try { std.sys.Fs.stat(f)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+        let f: str = tidy_folder(raw)
+        // One that was there before may be on a drive that is not plugged in now.
+        let known: bool = s.settings.folders.contains(f)
+        let is_dir: bool = known || (try { std.sys.Fs.stat(f)?.kind == .Dir } catch { std.sys.IoError { .. } => false })
         if !is_dir { return problem(400, "There is no folder at $f") }
-        if !good.contains(f) { good.push(f) }
+        if !good.any({ g => folder_key(g) == folder_key(f) }) { good.push(f) }
     }
     s.settings.folders = good.clone()
     s.scan = Scan.begin(good, s.settings.key)
-    if good.is_empty() { s.lib = Library {} }
+    if good.is_empty() {
+        s.lib = Library {}
+        if (try save_index(s.home, mut s.lib)).is_err() { return problem(500, "Could not save to disk.") }
+    }
     saved(try save_settings(s.home, s.settings), http.Response.json(200, s.scan.view(s.lib.tracks.len())))
 }
 
@@ -154,7 +170,7 @@ fn saved(done: Result<(), std.sys.IoError>, move answer: http.Response) -> http.
 fn scan_step(mut s: State) -> http.Response needs { std.sys.Fs } {
     if s.scan.active && s.scan.step(s.lib) {
         s.lib = Library.of(std.mem.take(mut s.scan.found))
-        if (try save_index(s.home, s.lib)).is_err() { return problem(500, "Could not save the library.") }
+        if (try save_index(s.home, mut s.lib)).is_err() { return problem(500, "Could not save the library.") }
     }
     http.Response.json(200, s.scan.view(s.lib.tracks.len()))
 }
@@ -180,52 +196,49 @@ fn enter_jam(mut s: State, req: http.Request, w: Who, fresh: bool) -> http.Respo
         let known: Vec<Item> = [it.clone() for it in body.items if it.src != "local" || s.lib.find(it.id) is .Some(_)]
         j.fill(known, body.pos, body.playing, now)
         s.jam_no += 1
-        let view: JamView = j.view(now)
-        s.jam = .Some(j)
+        let view: JamView = j.view(now, 0)
+        s.jam = .Some(move j)
         return http.Response.json(200, view).with_header("Set-Cookie", member_cookie(token))
     }
-    if s.jam is .Some(live) {
-        let j: Jam = live.clone()
-        let code: str = std.text.ascii_upper_str(body.code.trim())
-        if same_secret(code, j.code) {
-            j.sweep(now)
-            if !j.join(token, body.name, w.host, now) { return problem(409, "This jam is full.") }
-            let view: JamView = j.view(now)
-            s.jam = .Some(j)
-            return http.Response.json(200, view).with_header("Set-Cookie", member_cookie(token))
-        }
+    let wrong: http.Response = problem(404, "No jam has that code.")
+    let .Some(j) = std.mem.take(mut s.jam) else { return wrong }
+    let right: bool = same_secret(std.text.ascii_upper_str(body.code.trim()), j.code)
+    if right { j.sweep(now) }
+    let answer: http.Response = if !right {
+        wrong
+    } else if !j.join(token, body.name, w.host, now) {
+        problem(409, "This jam is full.")
+    } else {
+        http.Response.json(200, j.view(now, 0)).with_header("Set-Cookie", member_cookie(token))
     }
-    problem(404, "No jam has that code.")
+    s.jam = .Some(move j)
+    answer
 }
 
 fn command(mut s: State, req: http.Request, w: Who) -> http.Response needs { std.sys.Clock } {
     let c: Command = try { req.json<Command>()? } catch { _ => return problem(400, "Unknown request.") }
-    let .Some(live) = s.jam else { return problem(410, "The jam is over.") }
     if c.item is .Some(it) {
         if it.src == "local" && !w.host { return problem(403, "Only the host can add files from this computer.") }
         if it.src == "local" && !(s.lib.find(it.id) is .Some(_)) { return problem(404, "That file is gone.") }
     }
-    let j: Jam = live.clone()
+    let .Some(j) = std.mem.take(mut s.jam) else { return problem(410, "The jam is over.") }
     let now: u64 = now_ms()
-    match j.apply(w.num, c, now) {
-        .Done => {
-            let view: JamView = j.view(now)
-            s.jam = .Some(j)
-            http.Response.json(200, view)
-        }
+    let answer: http.Response = match j.apply(w.num, c, now) {
+        .Done => http.Response.json(200, j.view(now, c.q)),
         .Refused => problem(403, "The host controls playback in this jam."),
         .Full => problem(409, "The queue is full."),
         .Invalid => problem(400, "That did not fit the queue."),
     }
+    s.jam = .Some(move j)
+    answer
 }
 
 fn leave(mut s: State, w: Who) -> http.Response {
     if w.host {
         s.jam = .None
-    } else if s.jam is .Some(live) {
-        let j: Jam = live.clone()
+    } else if std.mem.take(mut s.jam) is .Some(j) {
         j.leave(w.num)
-        s.jam = .Some(j)
+        s.jam = .Some(move j)
     }
     http.Response.no_content().with_header("Set-Cookie", "sg_me=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
 }
@@ -238,8 +251,9 @@ fn may_play(s: State, w: Who, id: str) -> bool {
     j.items.any({ it => it.src == "local" && it.id == id })
 }
 
-/// A piece of a music file. Pieces are small, and the browser asks for the next one by itself.
-fn audio(t: Track, req: http.Request) -> http.Response needs { std.sys.Fs } {
+/// A piece of a music file. Pieces are small, and the browser asks for the next one by itself. The host
+/// has the file already, so only a friend's browser keeps a copy.
+fn audio(t: Track, req: http.Request, host: bool) -> http.Response needs { std.sys.Fs } {
     try {
         let fd: std.os.Fd = std.sys.Fs.open(t.path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -257,7 +271,7 @@ fn audio(t: Track, req: http.Request) -> http.Response needs { std.sys.Fs } {
         let end: u64 = from + part.len()
         if part.is_empty() { return problem(404, "That file is empty.") }
         let out: http.Response = http.Response.bytes(if whole { 200 } else { 206 }, move part)
-            .with_content_type(kind).with_header("Accept-Ranges", "bytes").with_header("Cache-Control", "private, max-age=3600")
+            .with_content_type(kind).with_header("Accept-Ranges", "bytes").with_header("Cache-Control", if host { "no-store" } else { "private, max-age=3600" })
         if whole { out } else { out.with_header("Content-Range", "bytes $from-${end - 1}/$size") }
     } catch {
         std.sys.IoError { .. } => problem(404, "That file is gone."),
@@ -283,9 +297,9 @@ fn answer(mut s: State, req: http.Request, w: Who) -> http.Response needs { std.
     let id: u32 = req.route_id
     if req.method() == .Post && !from_page(req) { return problem(403, "Open Sanguine to do that.") }
     if id == R_HOME { return home_page(s, req) }
-    if id == R_BACK { return page("text/html; charset=utf-8", ASSET_HTML) }
-    if id == R_CSS { return page("text/css; charset=utf-8", ASSET_CSS) }
-    if id == R_JS { return page("text/javascript; charset=utf-8", ASSET_JS) }
+    if id == R_BACK { return page("text/html; charset=utf-8", ASSET_HTML, false) }
+    if id == R_CSS { return page("text/css; charset=utf-8", ASSET_CSS, true) }
+    if id == R_JS { return page("text/javascript; charset=utf-8", ASSET_JS, true) }
     if id == R_ME { return me(s, w) }
     if id == R_TIME { return http.Response.json(200, TimeOut { now: now_ms() }) }
     if id == R_JOIN { return enter_jam(mut s, req, w, false) }
@@ -293,15 +307,16 @@ fn answer(mut s: State, req: http.Request, w: Who) -> http.Response needs { std.
         let file: str = req.param(0) ?? ""
         if !may_play(s, w, file) { return problem(403, "That song is not in the jam.") }
         let .Some(t) = s.lib.find(file) else { return problem(404, "That song is gone.") }
-        return if id == R_AUDIO { audio(t, req) } else { art(t) }
+        return if id == R_AUDIO { audio(t, req, w.host) } else { art(t) }
     }
     if id == R_DO || id == R_LEAVE {
-        if w.num == 0 && !w.host { return problem(410, "You are not in a jam.") }
+        // Without a seat the host may still end the jam, but has to sit down again to steer it.
+        if w.num == 0 && !(w.host && id == R_LEAVE) { return problem(410, "You are not in a jam.") }
         return if id == R_DO { command(mut s, req, w) } else { leave(mut s, w) }
     }
     if !w.host { return problem(403, "Only the host can do that.") }
     if id == R_FOLDERS { return set_folders(mut s, req) }
-    if id == R_LIBRARY { return http.Response.json(200, s.lib.views()) }
+    if id == R_LIBRARY { return http.Response.bytes(200, std.bytes.Bytes.into_vec(s.lib.rows())).with_content_type("application/json") }
     if id == R_SCAN { return scan_step(mut s) }
     if id == R_LIKES { return http.Response.json(200, s.settings.likes) }
     if id == R_LIKE { return like(mut s, req) }
@@ -338,10 +353,10 @@ fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/lists/{id}", R_LIST_DO)?
 }
 
-/// The version of the jam a waiting page already has, from `?v=`.
-fn known_version(req: http.Request) -> u64 {
+/// A number a waiting page tells: the version of the jam (`v`) or of the queue (`q`) it has already.
+fn known(req: http.Request, name: str) -> u64 {
     let pairs: Vec<(str, str)> = http.Form.parse(std.text.from_utf8_lossy(req.query()))
-    let text: str = http.Form.get_cloned(pairs, "v") ?? "0"
+    let text: str = http.Form.get_cloned(pairs, name) ?? "0"
     try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
 }
 
@@ -352,13 +367,14 @@ fn wait_flight(v: u64, jam_no: u64, now: u64) -> http.FlightId {
     http.FlightId.new(((jam_no & 65535u64) << 48u64) | (until << 32u64) | (v & 4294967295u64))
 }
 
-/// The jam for a held request once it is worth sending: when it changed, ended or time is up.
-fn wait_result(s: State, raw: u64, now: u64) -> Option<str> {
+/// The jam for a held request once it is worth sending: when it changed, ended or time is up. The queue
+/// goes along only when it is not the one numbered `q`, which the page has.
+fn wait_result(s: State, raw: u64, q: u64, now: u64) -> Option<str> {
     let .Some(j) = s.jam else { return .Some("null") }
     if (s.jam_no & 65535u64) != (raw >> 48u64) { return .Some("null") }
     let left: u64 = (((raw >> 32u64) & 65535u64) + 65536u64 - ((now / 1000u64) & 65535u64)) & 65535u64
     let changed: bool = (j.v & 4294967295u64) != (raw & 4294967295u64)
-    if changed || left == 0 || left > 32768u64 { .Some(std.json.encode(j.view(now))) } else { .None }
+    if changed || left == 0 || left > 32768u64 { .Some(std.json.encode(j.view(now, q))) } else { .None }
 }
 
 pub layer Player.Live(state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -372,11 +388,11 @@ pub layer Player.Live(state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>):
             let now: u64 = now_ms()
             let jam_no: u64 = Shared.with_mutex(state, { mut s =>
                 touch(mut s, w.num, now)
-                if hold_wait(mut s, meta.request_id, w.num) { s.jam_no } else { 0 }
+                if hold_wait(mut s, Held { request: meta.request_id, num: w.num, q: known(req, "q") }) { s.jam_no } else { 0 }
             })
             if jam_no == 0 { return .Reply(problem(429, "This jam is open in too many tabs.")) }
             let head: http.ResponseHead = http.ResponseHead.new(200u16).with_content_type("application/json") ?? http.ResponseHead.new(200u16)
-            return .Pull { head, flight: wait_flight(known_version(req), jam_no, now) }
+            return .Pull { head, flight: wait_flight(known(req, "v"), jam_no, now) }
         }
         if req.route_id == R_SHARE || req.route_id == R_SHARE_SET {
             if !w.host || (req.route_id == R_SHARE_SET && !from_page(req)) { return .Reply(problem(403, "Only the host can do that.")) }
@@ -393,9 +409,13 @@ pub layer Player.Live(state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>):
         .Reply(Shared.with_mutex(state, { mut s => answer(mut s, req, w) }))
     }
 
-    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now: u64 = now_ms()
-        let ready: Option<str> = Shared.with_mutex(state, { s => wait_result(s, flight.raw(), now) })
+        let ready: Option<str> = Shared.with_mutex(state, { s =>
+            let q: u64 = 0
+            for h in s.held { if h.request == meta.request_id { q = h.q } }
+            wait_result(s, flight.raw(), q, now)
+        })
         let .Some(text) = ready else { return .Wait }
         out.push_str(text)
         .Done
@@ -415,20 +435,19 @@ pub layer Player.Live(state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>):
     }
 }
 
-/// Makes room for one more waiting page of `num`, unless it has enough of them already.
-fn hold_wait(mut s: State, request: u64, num: u64) -> bool {
+/// Makes room for one more waiting page, unless its member has enough of them already.
+fn hold_wait(mut s: State, page: Held) -> bool {
     let mine: u64 = 0
-    for h in s.held { if h.num == num { mine += 1 } }
+    for h in s.held { if h.num == page.num { mine += 1 } }
     if mine >= MAX_WAITS { return false }
-    s.held.push(Held { request, num })
+    s.held.push(page)
     true
 }
 
 /// Notes that member `num` is still here, and lets go of those who are not.
 fn touch(mut s: State, num: u64, now: u64) {
-    let .Some(live) = s.jam else { return }
-    let j: Jam = live.clone()
+    let .Some(j) = std.mem.take(mut s.jam) else { return }
     for m in mut j.members { if m.num == num { m.seen = now } }
     j.sweep(now)
-    s.jam = .Some(j)
+    s.jam = .Some(move j)
 }
