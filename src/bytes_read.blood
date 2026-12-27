@@ -1,0 +1,74 @@
+/// Small bounded readers shared by the tag parsers. Every reader answers a neutral value when the
+/// bytes are missing, so a damaged music file can never trap the server.
+namespace sanguine
+
+/// Up to `len` bytes of `fd` from `at`; fewer at the end of the file, none when it cannot be read.
+pub fn fetch(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    while out.len() < len {
+        let want: u64 = len - out.len()
+        let from: u64 = at.saturating_add(out.len())
+        let got: u64 = try {
+            std.sys.Fs.read_at(fd, from, want, mut out)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Whether `b` holds `tag` at `at`.
+pub fn has_at(b: [u8], at: u64, tag: [u8]) -> bool {
+    if at > b.len() || tag.len() > b.len() - at { return false }
+    std.bytes.eq(b[at..at + tag.len()], tag)
+}
+
+/// Big-endian number of `n` (at most 8) bytes at `at`, or 0 when out of range.
+pub fn be(b: [u8], at: u64, n: u64) -> u64 {
+    if n > 8 || at > b.len() || n > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8u64) | b[at + i].to_u64() }
+    v
+}
+
+/// Little-endian 32-bit number at `at`, or 0 when out of range.
+pub fn le32(b: [u8], at: u64) -> u64 {
+    if at > b.len() || 4 > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0u64..4u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// ID3's 28-bit "synchsafe" number at `at`: seven bits per byte.
+pub fn synchsafe(b: [u8], at: u64) -> u64 {
+    if at > b.len() || 4 > b.len() - at { return 0 }
+    let v: u64 = 0
+    for i in 0u64..4u64 { v = (v << 7u64) | (b[at + i] & 127u8).to_u64() }
+    v
+}
+
+/// First position of `needle` in `b` at or after `from`.
+pub fn find_bytes(b: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || b.len() < needle.len() { return .None }
+    let last: u64 = b.len() - needle.len()
+    let at: u64 = from
+    while at <= last {
+        if std.bytes.eq(b[at..at + needle.len()], needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// `s` trimmed, without control characters, and cut to `max` bytes on a character boundary.
+pub fn clean(s: str, max: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in s.chars() {
+        if c < 32u32 || c == 127u32 { continue }
+        let one: str = ""
+        std.text.push_char(mut one, c)
+        if out.len() + one.len() > max { break }
+        out.push_str(one)
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim()
+}

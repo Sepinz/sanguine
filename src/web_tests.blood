@@ -1,0 +1,225 @@
+namespace sanguine
+
+const KEY: str = "HOSTKEYHOSTKEYHOSTKEYHOSTKEYHOSTKEY12345"
+
+/// A player that knows one song of ten bytes.
+fn small_player() -> Shared<Mutex<State>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home")?
+    std.sys.Fs.write("/a.mp3", b"0123456789")?
+    let track: Track = Track { id: "aa", path: "/a.mp3", title: "A", size: 10 }
+    Shared.new_mutex<State>(State { home: "/home", settings: Settings { key: KEY }, lib: Library.of([track]) })
+}
+
+fn ask(web: http.TestServer, path: str, who: str) -> http.TestRes needs { http.Exchange } {
+    web.call(http.TestReq.get(path).header("Cookie", who))
+}
+
+fn tell(web: http.TestServer, path: str, who: str, body: str) -> http.TestRes needs { http.Exchange } {
+    web.call(http.TestReq.post(path).header("Cookie", who).header("X-Sanguine", "1").body_json(body))
+}
+
+/// The cookie an answer sets, as the browser would send it back.
+fn given(r: http.TestRes) -> str {
+    let line: str = "${r.header("Set-Cookie") ?? ""}"
+    let end: u64 = line.find(";") ?? line.len()
+    line[0..end].clone()
+}
+
+test "only the key opens the host's side" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share { wanted: true })
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            for path in ["/api/library", "/api/likes", "/api/share", "/api/lists", "/api/keys"] {
+                assert ask(web, path, "").status == 403
+                assert ask(web, path, "sg_host=wrong").status == 403
+                assert ask(web, path, host).status == 200
+            }
+            assert ask(web, "/api/audio/aa", "").status == 403
+            assert tell(web, "/api/folders", "", "{\"folders\":[]}").status == 403
+            assert ask(web, "/?k=nope", "").header("Set-Cookie") is .None
+            assert given(ask(web, "/?k=$KEY", "")) == host
+            let bare: http.TestReq = http.TestReq.post("/api/scan").header("Cookie", host).body_json("{}")
+            assert web.call(bare).status == 403
+        }
+    }
+}
+
+test "a friend hears the queue and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share { wanted: true })
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            let made: http.TestRes = tell(web, "/api/jam/new", host, "{\"name\":\"Ada\"}")
+            assert made.status == 200
+            let host_in: str = "$host; ${given(made)}"
+            let code: str = Shared.with_mutex(state, { s => if s.jam is .Some(j) { j.code.clone() } else { "" } })
+            assert tell(web, "/api/jam/join", "", "{\"name\":\"Eve\",\"code\":\"AAAA\"}").status == 404
+            let friend: str = given(tell(web, "/api/jam/join", "", "{\"name\":\"Bo\",\"code\":\"$code\"}"))
+            assert friend.starts_with("sg_me=")
+            let add: str = "{\"op\":\"add\",\"item\":{\"src\":\"local\",\"id\":\"aa\",\"title\":\"A\"}}"
+            assert ask(web, "/api/audio/aa", friend).status == 403
+            assert tell(web, "/api/jam/do", friend, add).status == 403
+            assert tell(web, "/api/jam/do", host_in, add).status == 200
+            assert ask(web, "/api/audio/aa", friend).status == 200
+            assert ask(web, "/api/library", friend).status == 403
+            assert tell(web, "/api/jam/leave", friend, "{}").status == 204
+            assert ask(web, "/api/audio/aa", friend).status == 403
+            assert tell(web, "/api/jam/leave", host_in, "{}").status == 204
+            assert Shared.with_mutex(state, { s => s.jam is .None })
+            assert !Shared.with_mutex(share, { x => x.wanted })
+        }
+    }
+}
+
+test "audio comes in the asked-for pieces" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share { wanted: true })
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let req: http.TestReq = http.TestReq.get("/api/audio/aa").header("Cookie", "sg_host=$KEY").header("Range", "bytes=2-4")
+            let part: http.TestRes = web.call(req)
+            assert part.status == 206
+            assert part.body == b"234"
+            assert (part.header("Content-Range") ?? "") == "bytes 2-4/10"
+            let past: http.TestReq = http.TestReq.get("/api/audio/aa").header("Cookie", "sg_host=$KEY").header("Range", "bytes=50-")
+            assert web.call(past).status == 416
+        }
+    }
+}
+
+test "wrong codes never lock friends out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share {})
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let _ = tell(web, "/api/jam/new", "sg_host=$KEY", "{\"name\":\"Ada\"}")
+            let code: str = Shared.with_mutex(state, { s => if s.jam is .Some(j) { j.code.clone() } else { "" } })
+            for i in 0..50u64 { assert tell(web, "/api/jam/join", "", "{\"name\":\"Eve\",\"code\":\"$i\"}").status == 404 }
+            assert tell(web, "/api/jam/join", "", "{\"name\":\"Bo\",\"code\":\"$code\"}").status == 200
+        }
+    }
+}
+
+test "one member cannot hold every connection" {
+    let s: State = State { home: "", settings: Settings {} }
+    for i in 0..MAX_WAITS { assert hold_wait(mut s, i, 1) }
+    assert !hold_wait(mut s, 90, 1)
+    assert hold_wait(mut s, 91, 2)
+}
+
+test "a song belongs to who added it, not to a name, and the queue stays small enough to send" {
+    let j: Jam = Jam { code: "C", open: false }
+    let _ = j.join("h", "Ada", true, 0)
+    let _ = j.join("a", "Bo", false, 0)
+    let bo: u64 = j.members[1].num
+    let it: Item = Item { src: "audius", id: "x", title: "T" }
+    assert j.apply(bo, Command { op: "add", item: .Some(it.clone()) }, 0) == .Done
+    let uid: u64 = j.items[0].uid
+    j.leave(bo)
+    let _ = j.join("b", "Bo", false, 0)
+    assert j.members[1].name == "Bo"
+    assert j.apply(j.members[1].num, Command { op: "remove", uid }, 0) == .Refused
+    let long: Item = Item { src: "audius", id: std.text.repeat("x", 300), title: std.text.repeat("t", 200), artist: std.text.repeat("a", 200) }
+    let full: bool = false
+    for _i in 0..MAX_ITEMS { if j.apply(1, Command { op: "add", item: .Some(long.clone()) }, 0) == .Full { full = true } }
+    assert full
+    assert std.json.encode(j.view(0)).len() < 200000
+}
+
+test "a waiting page hears of changes, its time limit and the end of its own jam" {
+    let j: Jam = Jam { code: "C", v: 7 }
+    let s: State = State { home: "", settings: Settings {}, jam: .Some(j), jam_no: 3 }
+    let raw: u64 = wait_flight(7, 3, 1000000).raw()
+    assert wait_result(s, raw, 1001000) is .None
+    assert wait_result(s, raw, 1026000) is .Some(_)
+    assert wait_result(s, wait_flight(6, 3, 1000000).raw(), 1001000) is .Some(_)
+    s.jam_no = 4
+    assert (wait_result(s, raw, 1001000) ?? "") == "null"
+    s.jam = .None
+    assert (wait_result(s, raw, 1001000) ?? "") == "null"
+}
+
+test "a tunnel's address is found in its log" {
+    assert tunnel_address("INF |  https://blue-moon-9.trycloudflare.com  |") == "https://blue-moon-9.trycloudflare.com"
+    assert tunnel_address("requesting https://api.trycloudflare.com/tunnel") == ""
+    assert tunnel_address("starting") == ""
+}
+
+test "the host's songs move into the new jam at the same place" {
+    let j: Jam = Jam { code: "C" }
+    let _ = j.join("t", "Ada", true, 0)
+    let it: Item = Item { src: "audius", id: "x", title: "T", dur: 60000 }
+    j.fill([it.clone(), it.clone()], 5000, true, 1000)
+    assert j.items.len() == 2 && j.cur == j.items[0].uid && j.playing
+    assert j.playhead(1000 + LEAD_MS) == 5000
+    assert j.apply(1, Command { op: "clear" }, 2000) == .Done
+    assert j.items.len() == 1
+}
+
+test "the host keeps playlists, and nobody else sees or changes them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share {})
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            assert tell(web, "/api/lists", "", "{\"op\":\"new\",\"name\":\"Mix\"}").status == 403
+            assert tell(web, "/api/lists", host, "{\"op\":\"new\",\"name\":\" \"}").status == 400
+            assert tell(web, "/api/lists", host, "{\"op\":\"new\",\"name\":\"Mix\",\"from\":\"javascript:1\"}").status == 400
+            assert tell(web, "/api/lists", host, "{\"op\":\"new\",\"name\":\"Mix\"}").status == 200
+            let id: str = Shared.with_mutex(state, { s => s.lists[0].id.clone() })
+            let add: str = "{\"op\":\"add\",\"songs\":[{\"title\":\"Song\",\"artist\":\"Ada\"}]}"
+            assert tell(web, "/api/lists/$id", "", add).status == 403
+            assert tell(web, "/api/lists/$id", host, add).status == 200
+            assert tell(web, "/api/lists/nope", host, add).status == 404
+            assert tell(web, "/api/lists/$id", host, "{\"op\":\"dance\"}").status == 400
+            assert ask(web, "/api/lists/$id", "").status == 403
+            assert ask(web, "/api/lists/$id", host).status == 200
+            assert load_lists("/home")[0].songs[0].title == "Song"
+            assert tell(web, "/api/lists/$id", host, "{\"op\":\"delete\"}").status == 204
+            assert ask(web, "/api/lists/$id", host).status == 404
+            assert load_lists("/home").is_empty()
+        }
+    }
+}
+
+test "the host's keys are kept, checked, and told to the host alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let state: Shared<Mutex<State>> = small_player()?
+        defer Shared.release_mutex(move state)
+        let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share {})
+        defer Shared.release_mutex(move share)
+        provide { Player.Live(state, share) } {
+            let web: http.TestServer = http.TestServer.new()?
+            let host: str = "sg_host=$KEY"
+            assert tell(web, "/api/keys", "", "{\"youtube\":\"abc\"}").status == 403
+            assert tell(web, "/api/keys", host, "{\"youtube\":\"a b\"}").status == 400
+            assert tell(web, "/api/keys", host, "{\"youtube\":\"AIza-x_1\"}").status == 200
+            assert tell(web, "/api/keys", host, "{\"spotify\":\"0123abcd\"}").status == 200
+            let kept: Settings = load_settings("/home")?
+            assert tell(web, "/api/keys", host, "{\"jamendo\":\"ab12\"}").status == 200
+            assert load_settings("/home")?.jamendo == "ab12"
+            assert kept.youtube == "AIza-x_1" && kept.spotify == "0123abcd"
+            assert tell(web, "/api/keys", host, "{\"youtube\":\"\"}").status == 200
+            assert load_settings("/home")?.youtube == ""
+            assert ask(web, "/spotify?code=x&state=y", "").status == 200
+        }
+    }
+}

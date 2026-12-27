@@ -1,0 +1,139 @@
+namespace sanguine
+
+priv fn song(id: str, dur: u64) -> Command {
+    Command { op: "add", item: .Some(Item { src: "audius", id: id.clone(), title: "Song $id", dur }) }
+}
+
+/// A jam with the host as member 1 and a guest as member 2.
+priv fn two_people() -> Jam {
+    let j: Jam = Jam { code: "ABCD" }
+    let _ = j.join("host-token", "Ada", true, 1000)
+    let _ = j.join("guest-token", "Bo", false, 1000)
+    j
+}
+
+test "the first song starts for everyone with a head start" {
+    let j: Jam = two_people()
+    assert j.apply(2, song("a", 60000), 5000) == .Done
+    assert j.playing && j.at == 5000 + LEAD_MS && j.pos == 0
+    assert j.playhead(5000 + LEAD_MS + 1500) == 1500
+    assert j.view(5000).items[0].by == "Bo"
+}
+
+test "pause keeps the place and play resumes from it" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 60000), 0)
+    assert j.apply(1, Command { op: "pause" }, 10700) == .Done
+    assert j.pos == 10000 && !j.playing
+    assert j.playhead(99999) == 10000
+    let _ = j.apply(1, Command { op: "play" }, 20000)
+    assert j.playhead(21200) == 11000
+}
+
+test "one ending advances once, however often it is reported" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 10000), 0)
+    let _ = j.apply(1, song("b", 10000), 0)
+    let first: u64 = j.cur
+    assert j.apply(2, Command { op: "ended", uid: first }, 10700) == .Done
+    assert j.apply(1, Command { op: "ended", uid: first }, 10710) == .Invalid
+    assert j.cur == j.items[1].uid
+}
+
+test "a guest cannot skip by claiming the song ended" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 60000), 0)
+    assert j.apply(2, Command { op: "ended", uid: j.cur }, 5000) == .Refused
+}
+
+test "a song of unknown length gets one, and then guests may report its end" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("v", 0), 0)
+    let uid: u64 = j.cur
+    assert j.apply(2, Command { op: "ended", uid }, 10000) == .Refused
+    assert j.apply(2, Command { op: "length", uid, pos: 1000 }, 10000) == .Refused
+    assert j.apply(1, Command { op: "length", uid, pos: 60000 }, 10000) == .Done
+    assert j.items[0].dur == 60000
+    assert j.apply(1, Command { op: "length", uid, pos: 5 }, 10000) == .Invalid
+    assert j.apply(2, Command { op: "ended", uid }, 20000) == .Refused
+    assert j.apply(2, Command { op: "ended", uid }, 60000) == .Done
+}
+
+test "a song of unknown length does not hold the jam when the host is gone" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("v", 0), 0)
+    let uid: u64 = j.cur
+    assert j.apply(2, Command { op: "ended", uid }, 1000 + GONE_MS) == .Refused
+    assert j.apply(2, Command { op: "ended", uid }, 1000 + GONE_MS + 1) == .Done
+}
+
+test "a closed jam leaves playback to the host but still takes songs" {
+    let j: Jam = two_people()
+    let _ = j.apply(1, song("a", 60000), 0)
+    assert j.apply(2, Command { op: "open", open: false }, 0) == .Refused
+    assert j.apply(1, Command { op: "open", open: false }, 0) == .Done
+    assert j.apply(2, Command { op: "pause" }, 0) == .Refused
+    assert j.apply(2, Command { op: "remove", uid: j.cur }, 0) == .Refused
+    assert j.apply(2, song("b", 1000), 0) == .Done
+    assert j.apply(2, Command { op: "remove", uid: j.items[1].uid }, 0) == .Done
+}
+
+test "unknown sources, empty ids and strangers are refused" {
+    let j: Jam = two_people()
+    let bad: Item = Item { src: "https://evil.example", id: "x", title: "t" }
+    assert j.apply(1, Command { op: "add", item: .Some(bad) }, 0) == .Invalid
+    assert j.apply(9, song("a", 1), 0) == .Refused
+    assert j.apply(1, Command { op: "nonsense" }, 0) == .Invalid
+}
+
+test "a YouTube song is only ever a video id" {
+    let video: fn(str) -> bool = { id => valid_item(Item { src: "youtube", id: id.clone(), title: "T" }) }
+    assert video("aqz-KE-bpKQ")
+    assert video("_-_-_-_-_-0")
+    assert !video("aqz-KE-bpK")
+    assert !video("aqz-KE-bpKQQ")
+    assert !video("aqz-KE-bp?Q")
+    assert !video("../../../ab")
+    assert !video("aqz-KE-bpé")
+}
+
+test "songs from other catalogs have ids of the right shape" {
+    let ok: fn(str, str) -> bool = { src, id => valid_item(Item { src: src.clone(), id: id.clone(), title: "T" }) }
+    assert ok("soundcloud", "293")
+    assert !ok("soundcloud", "293&auto_play=true")
+    assert !ok("soundcloud", "293/1")
+    assert ok("jamendo", "350990/45992")
+    assert ok("jamendo", "350990")
+    assert !ok("jamendo", "350990/")
+    assert !ok("jamendo", "1/2/3")
+    assert ok("hearthis", "analog-summer/dancing-160k")
+    assert !ok("hearthis", "../x")
+    assert !ok("hearthis", "/x")
+    assert ok("commons", "Chopin, Nocturne op 32 no 1.ogg")
+    assert !ok("elsewhere", "1")
+}
+
+test "names stay unique and silent guests drop out" {
+    let j: Jam = two_people()
+    let _ = j.join("third", "Bo", false, 1000)
+    assert j.members[2].name == "Bo 2"
+    j.sweep(1000 + GONE_MS + 1)
+    assert j.members.len() == 1 && j.members[0].host
+}
+
+test "only the right token finds a member" {
+    let j: Jam = two_people()
+    assert j.member("guest-token") is .Some(1)
+    assert j.member("guest-tokex") is .None
+    assert j.member("") is .None
+}
+
+test "moving and jumping keep the queue whole" {
+    let j: Jam = two_people()
+    for id in ["a", "b", "c"] { let _ = j.apply(1, song(id, 1000), 0) }
+    let last: u64 = j.items[2].uid
+    assert j.apply(1, Command { op: "move", uid: last, to: 0 }, 0) == .Done
+    assert j.items[0].uid == last && j.items.len() == 3
+    assert j.apply(1, Command { op: "jump", uid: last }, 50) == .Done
+    assert j.cur == last
+}

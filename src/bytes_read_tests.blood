@@ -1,0 +1,21 @@
+namespace sanguine
+
+test "numbers read in both byte orders and never trap" {
+    let b: Vec<u8> = b"\x00\x01\x02\x03"
+    assert be(b, 0, 4) == 66051
+    assert be(b, 2, 4) == 0
+    assert le32(b, 0) == 50462976
+    assert le32(b, 9) == 0
+    assert synchsafe(b"\x00\x00\x02\x01", 0) == 257
+}
+
+test "clean trims controls and respects character boundaries" {
+    assert clean("  a\nb  ", 40) == "ab"
+    assert clean("ååå", 5) == "åå"
+    assert clean("", 5) == ""
+}
+
+test "find_bytes locates a needle" {
+    assert find_bytes(b"abcabc", 1, b"abc") is .Some(3)
+    assert find_bytes(b"ab", 0, b"abc") is .None
+}

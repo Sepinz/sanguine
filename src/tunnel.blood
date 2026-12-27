@@ -1,0 +1,68 @@
+/// The internet link: runs Cloudflare's free `cloudflared` while the host wants one, and stops it
+/// the moment they do not. The tunnel ends with this program.
+namespace sanguine
+
+const POLL_NS: u64 = 400000000
+
+/// The public address in `log`, once cloudflared has printed it.
+pub fn tunnel_address(log: str) -> str {
+    let b: [u8] = log
+    let .Some(end) = find_bytes(b, 0, b".trycloudflare.com") else { return "" }
+    let from: u64 = end
+    while from > 0 {
+        let c: u8 = b[from - 1]
+        if !(c == 45u8 || (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 122u8)) { break }
+        from -= 1
+    }
+    if from == end || log[from..end] == "api" { return "" }
+    "https://${log[from..end]}.trycloudflare.com"
+}
+
+fn wants(share: Shared<Mutex<Share>>) -> bool { Shared.with_mutex(share, { x => x.wanted && !x.quit }) }
+
+/// Waits for the host to ask for a link, over and over, until the program ends.
+fn tend_tunnel(share: Shared<Mutex<Share>>, port: u16) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    while !Shared.with_mutex(share, { x => x.quit }) {
+        if wants(share) {
+            let trouble: str = run_tunnel(share, port)
+            Shared.with_mutex(share, { mut x =>
+                x.url = ""
+                if x.wanted { x.error = trouble.clone() }
+                x.wanted = false
+            })
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: POLL_NS.to_i64() })
+    }
+}
+
+/// Runs one tunnel until it is no longer wanted or dies. Answers what went wrong, if anything.
+/// `own_group` ties cloudflared to this program, so it dies with it even when that is killed.
+fn run_tunnel(share: Shared<Mutex<Share>>, port: u16) -> str needs { std.sys.Process, std.sys.Fs } {
+    let usual: bool = std.sys.Fs.exists(CLOUDFLARED) ?? false
+    let c: std.sys.Command = std.sys.command(if usual { CLOUDFLARED } else { "cloudflared" })
+    c.args = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:$port"]
+    try {
+        let child: std.sys.IoChild = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: false })?
+        let log: std.bytes.Bytes = std.bytes.Bytes.new()
+        let alive: bool = true
+        while alive && wants(share) {
+            alive = read_log(mut child, mut log)
+            let found: str = tunnel_address(std.text.from_utf8_lossy(log))
+            if !found.is_empty() { Shared.with_mutex(share, { mut x => x.url = found.clone() }) }
+            if log.len() > 16384 { log.clear() }
+        }
+        child.abort()
+        if alive { "" } else { "The link closed. Check your internet connection and try again." }
+    } catch {
+        std.sys.IoError { .. } => "Cloudflare's cloudflared is not installed. Run: winget install --id Cloudflare.cloudflared",
+    }
+}
+
+/// Reads what the tunnel printed, waiting briefly. Answers `false` once it has ended.
+fn read_log(mut child: std.sys.IoChild, mut log: std.bytes.Bytes) -> bool {
+    try {
+        child.read_stderr_within(mut log, POLL_NS)? > 0
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .TimedOut,
+    }
+}

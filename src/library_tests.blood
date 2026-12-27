@@ -1,0 +1,42 @@
+namespace sanguine
+
+test "names, types and ids" {
+    assert stem_of(r"C:\Music\Ada - Low.v2.mp3") == "Ada - Low.v2"
+    assert stem_of("/m/.hidden") == ".hidden"
+    assert audio_type("A.FLAC") == "audio/flac"
+    assert audio_type("cover.jpg") == ""
+    assert track_id("a", "k").len() == 16
+    assert track_id("a", "k") == track_id("a", "k")
+    assert track_id("a", "k") != track_id("a", "other")
+}
+
+test "a scan finds music in subfolders, reuses known files and ends" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/music/sub")?
+        std.sys.Fs.write("/music/Ada - One.mp3", b"\xff\xfb\x90\x00")?
+        std.sys.Fs.write("/music/sub/Two.wav", b"RIFF")?
+        std.sys.Fs.write("/music/notes.txt", b"no")?
+        let s: Scan = Scan.begin(["/music"], "k")
+        let turns: u64 = 0
+        while !s.step(Library {}) && turns < 50 { turns += 1 }
+        assert !s.active && s.found.len() == 2
+        let l: Library = Library.of(s.found.clone())
+        assert l.find(track_id(std.path.join("/music", "Ada - One.mp3"), "k")) is .Some(_)
+        assert l.views().len() == 2
+    }
+}
+
+test "settings survive a restart and a damaged file is set aside" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        let s: Settings = Settings { key: "K", folders: ["/music"] }
+        let it: Item = Item { src: "audius", id: "x", title: "T" }
+        assert s.toggle_like(it)
+        save_settings("/home", s)?
+        assert load_settings("/home")?.likes.len() == 1
+        assert !s.toggle_like(it)
+        std.sys.Fs.write("/home/settings.json", b"{oops")?
+        assert load_settings("/home")?.key == ""
+        assert std.sys.Fs.exists("/home/settings.json.damaged")?
+    }
+}

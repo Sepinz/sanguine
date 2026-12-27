@@ -1,0 +1,72 @@
+namespace sanguine
+
+priv fn wish(title: str) -> Wish { Wish { title: title.clone(), artist: "Ada" } }
+
+priv fn found(n: u64, src: str, id: str) -> ListCommand {
+    ListCommand { op: "set", songs: [Wish { n, title: "", src: src.clone(), id: id.clone(), dur: 5000 }] }
+}
+
+test "songs get numbers that stay theirs when others leave" {
+    let p: Playlist = Playlist { id: "P", name: "Mix" }
+    assert p.apply(ListCommand { op: "add", songs: [wish("a"), wish("b"), wish("c")] }) == .Done
+    assert p.songs[1].n == 2
+    assert p.apply(ListCommand { op: "remove", songs: [Wish { n: 2, title: "" }] }) == .Done
+    assert p.apply(ListCommand { op: "add", songs: [wish("d")] }) == .Done
+    assert [s.n for s in p.songs] == [1, 3, 4]
+}
+
+test "finding a song keeps the words it was asked for" {
+    let p: Playlist = Playlist { id: "P", name: "Mix" }
+    let _ = p.apply(ListCommand { op: "add", songs: [Wish { title: "Song", artist: "Ada", want: 200000 }] })
+    assert p.apply(found(1, "youtube", "aqz-KE-bpKQ")) == .Done
+    assert p.songs[0].title == "Song" && p.songs[0].want == 200000 && p.songs[0].dur == 5000
+    assert p.view().found == 1
+    assert p.apply(found(1, "youtube", "not an id")) == .Invalid
+    assert p.apply(found(1, "file", "C:/x")) == .Invalid
+    assert p.apply(found(9, "audius", "x")) == .Done
+    assert p.apply(ListCommand { op: "set", songs: [Wish { n: 1, title: "", tried: "all" }] }) == .Done
+    assert p.view().found == 0 && p.songs[0].tried == "all"
+}
+
+test "a playlist takes only so much, and only plain values" {
+    let p: Playlist = Playlist { id: "P", name: "Mix" }
+    assert p.apply(ListCommand { op: "add", songs: [wish("")] }) == .Invalid
+    assert p.apply(ListCommand { op: "add", songs: [Wish { title: "a", src: "youtube", id: "\"><script>" }] }) == .Invalid
+    assert p.apply(ListCommand { op: "add", songs: [wish(std.text.repeat("t", 900))] }) == .Done
+    assert p.songs[0].title.len() <= 200
+    let many: Vec<Wish> = [wish("x") for _i in 0..MAX_SONGS]
+    assert p.apply(ListCommand { op: "add", songs: many }) == .Full
+    assert p.songs.len() == 1
+    assert p.apply(ListCommand { op: "rename", name: "  " }) == .Invalid
+    assert p.apply(ListCommand { op: "rename", name: "Road" }) == .Done
+    assert p.name == "Road"
+    assert p.apply(ListCommand { op: "dance" }) == .Invalid
+}
+
+test "only a real Spotify playlist address is kept as where a list came from" {
+    assert spotify_page("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
+    assert !spotify_page("https://open.spotify.com/playlist/")
+    assert !spotify_page("https://open.spotify.com/playlist/a\"b")
+    assert !spotify_page("https://open.spotify.com.evil.example/playlist/abc")
+    assert !spotify_page("javascript:alert(1)")
+}
+
+test "playlists come back after a restart, and a damaged one does not take the others along" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        assert load_lists("/home").is_empty()
+        save_list("/home", Playlist { id: "OLDER", name: "Mix", made: 1, songs: [Wish { n: 1, title: "a" }], next: 2 })?
+        save_list("/home", Playlist { id: "NEWER", name: "Road", made: 2 })?
+        std.sys.Fs.write("/home/lists/BROKEN.json", b"{\"id\":")?
+        let back: Vec<Playlist> = load_lists("/home")
+        assert [p.id.clone() for p in back] == ["NEWER", "OLDER"]
+        assert back[1].songs[0].title == "a" && back[1].next == 2
+        drop_list("/home", "OLDER")?
+        assert load_lists("/home").len() == 1
+    }
+}
+
+test "settings from before there were keys still load" {
+    let old: Settings = std.json.decode<Settings>("{\"key\":\"k\",\"folders\":[],\"likes\":[]}")?
+    assert old.key == "k" && old.youtube == "" && old.spotify == ""
+}

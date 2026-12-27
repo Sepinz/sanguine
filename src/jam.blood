@@ -1,0 +1,342 @@
+/// One jam: a shared queue and a shared playhead. Everything here is plain data and takes the time
+/// as an argument, so the rules can be tested without a server.
+namespace sanguine
+
+pub const MAX_ITEMS: u64 = 200
+pub const MAX_MEMBERS: u64 = 32
+/// Text the whole queue may hold, so news of it always fits one answer.
+pub const MAX_TEXT: u64 = 60000
+/// Head start for a new song, so everyone has buffered it before it sounds.
+pub const LEAD_MS: u64 = 700
+/// A member who has not asked for news for this long has left.
+pub const GONE_MS: u64 = 45000
+/// How early a guest may report the end of a song of known length.
+const END_SLACK_MS: u64 = 4000
+
+@derive(std.Json, Eq, std.Show)
+pub struct Item {
+    pub uid: u64 = 0,
+    pub src: str,
+    pub id: str,
+    pub title: str,
+    pub artist: str = "",
+    pub dur: u64 = 0,
+    pub by: str = "",
+    /// Number of the member who added it. Names can be taken again, numbers cannot.
+    pub who: u64 = 0,
+}
+
+pub struct Member {
+    pub token: str,
+    pub num: u64,
+    pub name: str,
+    pub host: bool,
+    pub seen: u64,
+}
+
+pub struct Jam {
+    pub code: str,
+    pub v: u64 = 1,
+    pub open: bool = true,
+    pub items: Vec<Item> = [],
+    pub cur: u64 = 0,
+    pub playing: bool = false,
+    pub pos: u64 = 0,
+    pub at: u64 = 0,
+    pub members: Vec<Member> = [],
+    pub next: u64 = 1,
+}
+
+@derive(std.Json, Eq, std.Show)
+pub struct MemberView { pub num: u64, pub name: str, pub host: bool }
+
+@derive(std.Json, Eq, std.Show)
+pub struct JamView {
+    pub code: str,
+    pub v: u64,
+    pub now: u64,
+    pub open: bool,
+    pub items: Vec<Item>,
+    pub cur: u64,
+    pub playing: bool,
+    pub pos: u64,
+    pub at: u64,
+    pub members: Vec<MemberView>,
+}
+
+/// One request to change the jam. `op` picks which of the other fields count.
+@derive(std.Json)
+pub struct Command {
+    pub op: str,
+    pub uid: u64 = 0,
+    pub to: u64 = 0,
+    pub pos: u64 = 0,
+    pub open: bool = false,
+    pub item: Option<Item> = .None,
+}
+
+@derive(Eq, std.Show, Copy)
+pub enum Verdict { Done, Refused, Invalid, Full }
+
+/// What everybody in the jam may see. Member tokens stay on the server.
+pub fn Jam.view(j: Jam, now: u64) -> JamView {
+    JamView {
+        code: j.code.clone(), v: j.v, now, open: j.open, items: j.items.clone(), cur: j.cur,
+        playing: j.playing, pos: j.pos, at: j.at,
+        members: [MemberView { num: m.num, name: m.name.clone(), host: m.host } for m in j.members],
+    }
+}
+
+/// Lets somebody in under `name`, made unique, or answers `false` when the jam is full.
+pub fn Jam.join(mut j: Jam, token: str, name: str, host: bool, now: u64) -> bool {
+    if j.members.len() >= MAX_MEMBERS { return false }
+    let base: str = clean(name, 24)
+    if base.is_empty() { base = "Guest" }
+    let shown: str = base.clone()
+    let n: u64 = 2
+    while j.members.any({ m => m.name == shown }) {
+        shown = "$base $n"
+        n += 1
+    }
+    j.members.push(Member { token: token.clone(), num: j.next, name: shown, host, seen: now })
+    j.next += 1
+    j.v += 1
+    true
+}
+
+/// Place of the member holding `token`.
+pub fn Jam.member(j: Jam, token: str) -> Option<u64> {
+    if token.is_empty() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..j.members.len() {
+        if same_secret(j.members[i].token, token) { found = .Some(i) }
+    }
+    found
+}
+
+/// Compares two secrets in a time that does not depend on where they differ.
+pub fn same_secret(a: str, b: str) -> bool {
+    a.len() == b.len() && a.len() > 0 && std.crypto.ct_eq(a, b)
+}
+
+/// Drops members who stopped asking for news; the host's seat is kept.
+pub fn Jam.sweep(mut j: Jam, now: u64) {
+    let before: u64 = j.members.len()
+    j.members.retain({ m => m.host || m.seen.saturating_add(GONE_MS) >= now })
+    if j.members.len() != before { j.v += 1 }
+}
+
+pub fn Jam.leave(mut j: Jam, num: u64) {
+    let before: u64 = j.members.len()
+    j.members.retain({ m => m.num != num || m.host })
+    if j.members.len() != before { j.v += 1 }
+}
+
+/// Where the current song is at `now`, in milliseconds.
+pub fn Jam.playhead(j: Jam, now: u64) -> u64 {
+    if j.playing && now > j.at { j.pos + (now - j.at) } else { j.pos }
+}
+
+priv fn index_of(j: Jam, uid: u64) -> Option<u64> {
+    for i in 0..j.items.len() {
+        if j.items[i].uid == uid { return .Some(i) }
+    }
+    .None
+}
+
+priv fn start(mut j: Jam, uid: u64, now: u64) {
+    j.cur = uid
+    j.pos = 0
+    j.at = now + LEAD_MS
+    j.playing = uid != 0
+}
+
+/// Starts the song `step` places after the current one, or stops at the end of the queue.
+priv fn advance(mut j: Jam, now: u64) {
+    let next: u64 = match index_of(j, j.cur) {
+        .Some(i) => if i + 1 < j.items.len() { j.items[i + 1].uid } else { 0 },
+        .None => 0,
+    }
+    start(mut j, next, now)
+}
+
+/// Only these sources can be queued, each by an id its own site resolves. A free web address is
+/// not accepted, because every friend's browser would open it.
+pub fn valid_item(it: Item) -> bool {
+    if it.id.is_empty() || it.id.len() > 300 || it.title.is_empty() { return false }
+    let plain: bool = true
+    for c in it.id.chars() { if c < 32u32 || c == 127u32 { plain = false } }
+    if it.src == "youtube" { return video_id(it.id) }
+    if it.src == "soundcloud" { return made_of(it.id, false, 0) }
+    if it.src == "jamendo" { return made_of(it.id, false, 1) }
+    if it.src == "hearthis" { return made_of(it.id, true, 1) }
+    plain && (it.src == "local" || it.src == "audius" || it.src == "archive" || it.src == "radio" || it.src == "commons")
+}
+
+/// Whether `id` is digits, or with `names` also letters, `-` and `_`, in at most `slashes` + 1 parts.
+priv fn made_of(id: str, names: bool, slashes: u64) -> bool {
+    let seen: u64 = 0
+    let empty: bool = true
+    for c in id.chars() {
+        let digit: bool = c >= 48u32 && c <= 57u32
+        let name: bool = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) || c == 45u32 || c == 95u32
+        if c == 47u32 {
+            if empty { return false }
+            seen = seen + 1
+        } else if !digit && !(names && name) { return false }
+        empty = c == 47u32
+    }
+    !empty && seen <= slashes
+}
+
+/// Whether `id` has the exact shape of a YouTube video id, which ends up in a player's address.
+priv fn video_id(id: str) -> bool {
+    if id.len() != 11 { return false }
+    for c in id.chars() {
+        let letter: bool = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32)
+        let digit: bool = c >= 48u32 && c <= 57u32
+        if !letter && !digit && c != 45u32 && c != 95u32 { return false }
+    }
+    true
+}
+
+/// Applies `c` for member number `who`. Anyone may add songs and take back their own; the rest
+/// needs the host, or a jam the host left open.
+pub fn Jam.apply(mut j: Jam, who: u64, c: Command, now: u64) -> Verdict {
+    let host: bool = false
+    let name: str = ""
+    for m in j.members {
+        if m.num == who {
+            host = m.host
+            name = m.name.clone()
+        }
+    }
+    if name.is_empty() { return .Refused }
+    let trusted: bool = host || j.open
+    let verdict: Verdict = if c.op == "add" {
+        add_item(mut j, c, who, name, now)
+    } else if c.op == "ended" {
+        end_song(mut j, c.uid, host, now)
+    } else if c.op == "length" {
+        note_length(mut j, c, host, who)
+    } else if c.op == "remove" {
+        remove_item(mut j, c.uid, trusted, who, now)
+    } else if c.op == "open" {
+        if host {
+            j.open = c.open
+            .Done
+        } else { .Refused }
+    } else if !trusted {
+        .Refused
+    } else {
+        drive(mut j, c, now)
+    }
+    if verdict == .Done { j.v += 1 }
+    verdict
+}
+
+priv fn add_item(mut j: Jam, c: Command, who: u64, name: str, now: u64) -> Verdict {
+    let .Some(it) = c.item else { return .Invalid }
+    if !valid_item(it) { return .Invalid }
+    let text: u64 = it.id.len()
+    for x in j.items { text += x.id.len() + x.title.len() + x.artist.len() + x.by.len() }
+    if j.items.len() >= MAX_ITEMS || text > MAX_TEXT { return .Full }
+    let uid: u64 = j.next
+    j.next += 1
+    j.items.push(Item {
+        uid, src: it.src.clone(), id: it.id.clone(), title: clean(it.title, NAME_LIMIT),
+        artist: clean(it.artist, NAME_LIMIT), dur: std.num.min(it.dur, 86400000u64), by: name.clone(), who,
+    })
+    if j.cur == 0 { start(mut j, uid, now) }
+    .Done
+}
+
+/// Carries what the host was already hearing into the new jam, at the same place in the song.
+pub fn Jam.fill(mut j: Jam, items: Vec<Item>, pos: u64, playing: bool, now: u64) {
+    let who: u64 = j.members[0].num
+    let by: str = j.members[0].name.clone()
+    for it in items { let _ = add_item(mut j, Command { op: "add", item: .Some(it.clone()) }, who, by, now) }
+    if j.cur == 0 { return }
+    j.pos = std.num.min(pos, 86400000u64)
+    j.playing = playing
+}
+
+priv fn remove_item(mut j: Jam, uid: u64, trusted: bool, who: u64, now: u64) -> Verdict {
+    let .Some(i) = index_of(j, uid) else { return .Invalid }
+    if !trusted && j.items[i].who != who { return .Refused }
+    if uid == j.cur { advance(mut j, now) }
+    j.items.retain({ it => it.uid != uid })
+    .Done
+}
+
+/// Fills in the length of a song nobody knew it of when it was added. Only the host and whoever
+/// added it may, because the length decides when guests are believed about its end.
+priv fn note_length(mut j: Jam, c: Command, host: bool, who: u64) -> Verdict {
+    let .Some(i) = index_of(j, c.uid) else { return .Invalid }
+    if !host && j.items[i].who != who { return .Refused }
+    if j.items[i].dur > 0 || c.pos == 0 { return .Invalid }
+    j.items[i].dur = std.num.min(c.pos, 86400000u64)
+    .Done
+}
+
+/// Moves on once, however many people report the same ending. A guest is believed only when the
+/// song is nearly over, so reporting an ending is no way around the host's controls. With a length
+/// nobody knows, guests are believed once the host is gone, so the jam does not stop there.
+priv fn end_song(mut j: Jam, uid: u64, host: bool, now: u64) -> Verdict {
+    if uid == 0 || uid != j.cur { return .Invalid }
+    let .Some(i) = index_of(j, uid) else { return .Invalid }
+    let dur: u64 = j.items[i].dur
+    let near_end: bool = dur > 0 && j.playhead(now) + END_SLACK_MS >= dur
+    let unknown: bool = dur == 0 && j.members.any({ m => m.host && m.seen.saturating_add(GONE_MS) < now })
+    if !host && !near_end && !unknown { return .Refused }
+    advance(mut j, now)
+    .Done
+}
+
+priv fn drive(mut j: Jam, c: Command, now: u64) -> Verdict {
+    if c.op == "play" {
+        if j.cur == 0 {
+            if j.items.is_empty() { return .Invalid }
+            let first: u64 = j.items[0].uid
+            start(mut j, first, now)
+        } else if !j.playing {
+            j.at = now + 200
+            j.playing = true
+        }
+        .Done
+    } else if c.op == "pause" {
+        j.pos = j.playhead(now)
+        j.at = now
+        j.playing = false
+        .Done
+    } else if c.op == "seek" {
+        if j.cur == 0 { return .Invalid }
+        j.pos = std.num.min(c.pos, 86400000u64)
+        j.at = now + 200
+        .Done
+    } else if c.op == "jump" {
+        if !(index_of(j, c.uid) is .Some(_)) { return .Invalid }
+        start(mut j, c.uid, now)
+        .Done
+    } else if c.op == "next" {
+        advance(mut j, now)
+        .Done
+    } else if c.op == "clear" {
+        let cur: u64 = j.cur
+        j.items.retain({ it => it.uid == cur })
+        .Done
+    } else if c.op == "move" {
+        let .Some(from) = index_of(j, c.uid) else { return .Invalid }
+        let it: Item = j.items[from].clone()
+        j.items.retain({ x => x.uid != c.uid })
+        let to: u64 = std.num.min(c.to, j.items.len())
+        try {
+            j.items.insert(to, move it)?
+            .Done
+        } catch {
+            std.NotFound { .. } => .Invalid,
+        }
+    } else {
+        .Invalid
+    }
+}

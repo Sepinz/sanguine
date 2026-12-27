@@ -1,0 +1,70 @@
+/// Requests about playlists and the host's own keys. Only the host gets this far.
+namespace sanguine
+
+@derive(std.Json)
+struct Keys { youtube: str, spotify: str, jamendo: str }
+/// A key that is left out stays as it is; an empty one is forgotten.
+@derive(std.Json)
+struct KeysIn { youtube: Option<str> = .None, spotify: Option<str> = .None, jamendo: Option<str> = .None }
+
+fn answer_lists(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let id: u32 = req.route_id
+    if id == R_KEYS { return http.Response.json(200, Keys { youtube: s.settings.youtube.clone(), spotify: s.settings.spotify.clone(), jamendo: s.settings.jamendo.clone() }) }
+    if id == R_KEYS_SET { return set_keys(mut s, req) }
+    if id == R_LISTS { return http.Response.json(200, [p.view() for p in s.lists]) }
+    if id == R_LIST_NEW { return new_list(mut s, req) }
+    if id != R_LIST && id != R_LIST_DO { return http.Response.status(404) }
+    let name: str = req.param(0) ?? ""
+    let .Some(at) = list_at(s, name) else { return problem(404, "That playlist is gone.") }
+    if id == R_LIST { return http.Response.json(200, s.lists[at]) }
+    change_list(mut s, req, at)
+}
+
+fn list_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.lists.len() { if s.lists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Keys are letters, digits, `-` and `_`; anything else was pasted by mistake.
+fn key_like(text: str) -> bool { text.len() <= 100 && letters_only(text.replace("-", "").replace("_", "")) }
+
+fn set_keys(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let body: KeysIn = try { req.json<KeysIn>()? } catch { _ => return problem(400, "Send a key.") }
+    let youtube: str = (body.youtube ?? s.settings.youtube).trim()
+    let spotify: str = (body.spotify ?? s.settings.spotify).trim()
+    let jamendo: str = (body.jamendo ?? s.settings.jamendo).trim()
+    if !key_like(youtube) || !key_like(spotify) || !key_like(jamendo) { return problem(400, "That does not look like a key. Copy it again.") }
+    s.settings.youtube = youtube.clone()
+    s.settings.spotify = spotify.clone()
+    s.settings.jamendo = jamendo.clone()
+    saved(try save_settings(s.home, s.settings), http.Response.json(200, Keys { youtube, spotify, jamendo }))
+}
+
+fn new_list(mut s: State, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let c: ListCommand = try { req.json<ListCommand>()? } catch { _ => return problem(400, "Send a name.") }
+    let name: str = clean(c.name, NAME_LIMIT)
+    if name.is_empty() { return problem(400, "Give the playlist a name.") }
+    if !c.from.is_empty() && !spotify_page(c.from) { return problem(400, "That is not a Spotify playlist.") }
+    if s.lists.len() >= MAX_LISTS { return problem(409, "There is no room for more playlists.") }
+    let id: str = try { random_text(12)? } catch { _ => return problem(500, "No randomness available.") }
+    let p: Playlist = Playlist { id, name, from: c.from.clone(), made: now_ms() }
+    let view: PlaylistView = p.view()
+    if (try save_list(s.home, p)).is_err() { return problem(500, "Could not save to disk.") }
+    s.lists.insert(0, move p) ?? ()
+    http.Response.json(200, view)
+}
+
+fn change_list(mut s: State, req: http.Request, at: u64) -> http.Response needs { std.sys.Fs } {
+    let c: ListCommand = try { req.json<ListCommand>()? } catch { _ => return problem(400, "Unknown request.") }
+    if c.op == "delete" {
+        let id: str = s.lists[at].id.clone()
+        if (try drop_list(s.home, id)).is_err() { return problem(500, "Could not delete the playlist's file.") }
+        s.lists.retain({ p => p.id != id })
+        return http.Response.no_content()
+    }
+    match s.lists[at].apply(c) {
+        .Done => saved(try save_list(s.home, s.lists[at]), http.Response.json(200, s.lists[at].view())),
+        .Full => problem(409, "A playlist holds at most $MAX_SONGS songs."),
+        _ => problem(400, "That did not fit the playlist."),
+    }
+}

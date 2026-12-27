@@ -1,0 +1,75 @@
+/// What survives a restart: the host key, the music folders, liked songs and the library index.
+/// Files are replaced in one step, so a crash never leaves half a file.
+namespace sanguine
+
+const MAX_LIKES: u64 = 5000
+
+@derive(std.Json)
+pub struct Settings {
+    pub key: str = "",
+    pub folders: Vec<str> = [],
+    pub likes: Vec<Item> = [],
+    /// The host's own Google key for searching YouTube, and their Spotify app's public id.
+    pub youtube: str = "",
+    pub spotify: str = "",
+    /// The host's own Jamendo client id, for more searches a day.
+    pub jamendo: str = "",
+}
+
+@derive(std.Json)
+priv struct Index { tracks: Vec<Track> }
+
+/// `n` random bytes as text that is safe in links, or a failure when the system has none to give.
+pub fn random_text(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(n)?
+    let set: [u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for b in raw { out.push_byte(set[(b & 31u8).to_u64()]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Settings from `home`; only a missing file gives fresh ones, since a file that is merely locked
+/// must not be replaced. A damaged file is kept beside the new one rather than lost.
+pub fn load_settings(home: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = std.path.join(home, "settings.json")
+    try {
+        std.json.decode<Settings>(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => Settings {},
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            std.sys.Fs.rename(path, "$path.damaged") ?? ()
+            Settings {}
+        },
+    }
+}
+
+pub fn save_settings(home: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(std.path.join(home, "settings.json"), std.json.encode(s))?
+}
+
+/// The library as of the last scan; anything unreadable just means scanning again.
+pub fn load_index(home: str) -> Library needs { std.sys.Fs } {
+    let ix: Index = try {
+        std.json.decode<Index>(std.sys.Fs.read_text(std.path.join(home, "library.json"))?)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Index { tracks: [] },
+    }
+    let Index { tracks } = move ix
+    Library.of(move tracks)
+}
+
+pub fn save_index(home: str, l: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ix: Index = Index { tracks: l.tracks.clone() }
+    std.sys.Fs.write_atomic(std.path.join(home, "library.json"), std.json.encode(ix))?
+}
+
+/// Likes `it`, or takes the like back when it was liked. Answers whether it is liked now.
+pub fn Settings.toggle_like(mut s: Settings, it: Item) -> bool {
+    let before: u64 = s.likes.len()
+    s.likes.retain({ x => x.src != it.src || x.id != it.id })
+    if s.likes.len() != before { return false }
+    if s.likes.len() >= MAX_LIKES { return false }
+    s.likes.push(it.clone())
+    true
+}

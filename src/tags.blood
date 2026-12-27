@@ -1,0 +1,344 @@
+/// Title, artist, album, length and cover position of a music file. Covers are never loaded here:
+/// only where they sit in the file is kept, so a big library stays small in memory.
+namespace sanguine
+
+const MAX_FRAMES: u64 = 400
+const TEXT_LIMIT: u64 = 4096
+const NAME_LIMIT: u64 = 200
+const COMMENT_LIMIT: u64 = 131072
+
+@derive(Eq, std.Show)
+pub struct Tags {
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub dur: u64 = 0,
+    pub art_at: u64 = 0,
+    pub art_len: u64 = 0,
+    pub art_mime: str = "",
+}
+
+/// Reads the tags of open file `fd` (`size` bytes), told apart by content rather than by name.
+pub fn read_tags(fd: std.os.Fd, size: u64) -> Tags needs { std.sys.Fs } {
+    let head: Vec<u8> = fetch(fd, 0, 64)
+    let t: Tags = Tags {}
+    if has_at(head, 0, b"fLaC") {
+        read_flac(fd, size, 4, mut t)
+    } else if has_at(head, 4, b"ftyp") {
+        read_mp4(fd, size, mut t)
+    } else if has_at(head, 0, b"OggS") {
+        read_ogg(fd, mut t)
+    } else if has_at(head, 0, b"RIFF") && has_at(head, 8, b"WAVE") {
+        read_wav(fd, size, mut t)
+    } else {
+        let audio: u64 = if has_at(head, 0, b"ID3") { read_id3(fd, size, head, mut t) } else { 0 }
+        if has_at(fetch(fd, audio, 4), 0, b"fLaC") {
+            read_flac(fd, size, audio + 4, mut t)
+        } else {
+            t.dur = mp3_length(fetch(fd, audio, 4096), size.saturating_sub(audio))
+        }
+    }
+    t
+}
+
+/// Text of one ID3 value: a leading encoding byte, then Latin-1, UTF-16 or UTF-8.
+pub fn id3_text(b: [u8]) -> str {
+    if b.len() < 2 { return "" }
+    let body: [u8] = b[1..]
+    let enc: u8 = b[0]
+    let out: str = ""
+    if enc == 3u8 {
+        let end: u64 = std.bytes.find_byte(body, 0, body.len(), 0u8)
+        out = std.text.from_utf8_lossy(body[..end])
+    } else if enc == 1u8 || enc == 2u8 {
+        out = utf16_text(body, enc == 2u8)
+    } else {
+        for c in body {
+            if c == 0u8 { break }
+            push_code(mut out, c.to_u32())
+        }
+    }
+    clean(out, NAME_LIMIT)
+}
+
+priv fn utf16_text(b: [u8], big_default: bool) -> str {
+    let big: bool = big_default
+    let at: u64 = 0
+    if has_at(b, 0, b"\xff\xfe") {
+        big = false
+        at = 2
+    } else if has_at(b, 0, b"\xfe\xff") {
+        big = true
+        at = 2
+    }
+    let out: str = ""
+    while at + 2 <= b.len() {
+        let u: u32 = utf16_unit(b, at, big)
+        at += 2
+        if u == 0u32 { break }
+        if u >= 55296u32 && u < 56320u32 && at + 2 <= b.len() {
+            let low: u32 = utf16_unit(b, at, big)
+            if low >= 56320u32 && low < 57344u32 {
+                at += 2
+                push_code(mut out, 65536u32 + ((u - 55296u32) << 10u32) + (low - 56320u32))
+            }
+        } else if u < 55296u32 || u >= 57344u32 {
+            push_code(mut out, u)
+        }
+    }
+    out
+}
+
+/// Appends the character numbered `code`, or nothing when there is no such character.
+priv fn push_code(mut out: str, code: u32) {
+    if std.text.Char.check(code) is .Some(c) { std.text.push_char(mut out, c) }
+}
+
+priv fn utf16_unit(b: [u8], at: u64, big: bool) -> u32 {
+    let first: u32 = b[at].to_u32()
+    let second: u32 = b[at + 1].to_u32()
+    if big { (first << 8u32) | second } else { (second << 8u32) | first }
+}
+
+/// Parses an ID3v2 tag at the start of the file and answers where the audio begins.
+priv fn read_id3(fd: std.os.Fd, size: u64, head: [u8], mut t: Tags) -> u64 needs { std.sys.Fs } {
+    if head.len() < 10 { return 0 }
+    let ver: u8 = head[3]
+    let flags: u8 = head[5]
+    let end: u64 = std.num.min(10 + synchsafe(head, 6), size)
+    let unsync: bool = (flags & 128u8) != 0u8
+    let at: u64 = 10
+    if (flags & 64u8) != 0u8 && ver >= 3u8 {
+        let ext: Vec<u8> = fetch(fd, 10, 4)
+        at += if ver == 4u8 { synchsafe(ext, 0) } else { be(ext, 0, 4) + 4 }
+    }
+    let old: bool = ver == 2u8
+    let head_len: u64 = if old { 6 } else { 10 }
+    let seen: u64 = 0
+    while at + head_len < end && seen < MAX_FRAMES {
+        seen += 1
+        let h: Vec<u8> = fetch(fd, at, head_len)
+        if h.len() < head_len || h[0] == 0u8 { break }
+        let len: u64 = if old { be(h, 3, 3) } else if ver == 4u8 { synchsafe(h, 4) } else { be(h, 4, 4) }
+        let body: u64 = at + head_len
+        if len == 0 || len > end - body { break }
+        read_id3_frame(fd, h, body, len, unsync, mut t)
+        at = body + len
+    }
+    end
+}
+
+priv fn read_id3_frame(fd: std.os.Fd, h: [u8], body: u64, len: u64, unsync: bool, mut t: Tags) needs { std.sys.Fs } {
+    let take: u64 = std.num.min(len, TEXT_LIMIT)
+    if has_at(h, 0, b"TIT2") || has_at(h, 0, b"TT2") {
+        t.title = id3_text(fetch(fd, body, take))
+    } else if has_at(h, 0, b"TPE1") || has_at(h, 0, b"TP1") {
+        t.artist = id3_text(fetch(fd, body, take))
+    } else if has_at(h, 0, b"TALB") || has_at(h, 0, b"TAL") {
+        t.album = id3_text(fetch(fd, body, take))
+    } else if t.art_len == 0 && !unsync && (has_at(h, 0, b"APIC") || has_at(h, 0, b"PIC")) {
+        find_cover(fd, body, len, mut t)
+    }
+}
+
+/// Finds an embedded picture by its own signature, which is steadier than trusting its label.
+priv fn find_cover(fd: std.os.Fd, body: u64, len: u64, mut t: Tags) needs { std.sys.Fs } {
+    let b: Vec<u8> = fetch(fd, body, std.num.min(len, 1024))
+    for i in 0..b.len() {
+        let mime: str = picture_mime(b.view_of()[i..])
+        if mime.is_empty() { continue }
+        t.art_at = body + i
+        t.art_len = len - i
+        t.art_mime = mime
+        return
+    }
+}
+
+/// The type of a picture starting with `b`, or nothing when it is not one a browser may show.
+pub fn picture_mime(b: [u8]) -> str {
+    if has_at(b, 0, b"\xff\xd8\xff") { return "image/jpeg" }
+    if has_at(b, 0, b"\x89PNG\x0d\x0a") { return "image/png" }
+    if has_at(b, 0, b"RIFF") && has_at(b, 8, b"WEBP") { return "image/webp" }
+    ""
+}
+
+/// Length in milliseconds of MPEG audio starting in `b`, from its frame count or its bit rate.
+pub fn mp3_length(b: [u8], audio_bytes: u64) -> u64 {
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        if b[at] == 255u8 && (b[at + 1] & 224u8) == 224u8 {
+            let ms: u64 = mp3_frame_length(b, at, audio_bytes)
+            if ms > 0 { return ms }
+        }
+        at += 1
+    }
+    0
+}
+
+const RATES_V1: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+const RATES_V2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+const HERTZ: [u64; 3] = [44100, 48000, 32000]
+
+priv fn mp3_frame_length(b: [u8], at: u64, audio_bytes: u64) -> u64 {
+    let ver: u8 = (b[at + 1] >> 3u8) & 3u8
+    let layer: u8 = (b[at + 1] >> 1u8) & 3u8
+    let rate_at: u64 = (b[at + 2] >> 4u8).to_u64()
+    let hz_at: u64 = ((b[at + 2] >> 2u8) & 3u8).to_u64()
+    if ver == 1u8 || layer != 1u8 || rate_at == 0 || rate_at > 14 || hz_at > 2 { return 0 }
+    let v1: bool = ver == 3u8
+    let hz: u64 = if v1 { HERTZ[hz_at] } else if ver == 2u8 { HERTZ[hz_at] / 2 } else { HERTZ[hz_at] / 4 }
+    let mono: bool = (b[at + 3] >> 6u8) == 3u8
+    let side: u64 = if v1 { if mono { 17 } else { 32 } } else { if mono { 9 } else { 17 } }
+    let x: u64 = at + 4 + side
+    if (has_at(b, x, b"Xing") || has_at(b, x, b"Info")) && (be(b, x + 4, 4) & 1u64) == 1u64 {
+        let samples: u64 = if v1 { 1152 } else { 576 }
+        return be(b, x + 8, 4) * samples * 1000 / hz
+    }
+    let kbps: u64 = if v1 { RATES_V1[rate_at] } else { RATES_V2[rate_at] }
+    std.num.min(audio_bytes, 1099511627776u64) * 8 / kbps
+}
+
+priv fn read_flac(fd: std.os.Fd, size: u64, start: u64, mut t: Tags) needs { std.sys.Fs } {
+    let at: u64 = start
+    let last: bool = false
+    let seen: u64 = 0
+    while !last && at + 4 <= size && seen < MAX_FRAMES {
+        seen += 1
+        let h: Vec<u8> = fetch(fd, at, 4)
+        if h.len() < 4 { break }
+        last = (h[0] & 128u8) != 0u8
+        let kind: u8 = h[0] & 127u8
+        let len: u64 = be(h, 1, 3)
+        let body: u64 = at + 4
+        if len > size - body { break }
+        if kind == 0u8 {
+            let b: Vec<u8> = fetch(fd, body, 18)
+            let packed: u64 = be(b, 10, 8)
+            let hz: u64 = packed >> 44u64
+            let samples: u64 = packed & 68719476735u64
+            if hz > 0 { t.dur = samples * 1000 / hz }
+        } else if kind == 4u8 {
+            read_comments(fetch(fd, body, std.num.min(len, COMMENT_LIMIT)), 0, mut t)
+        } else if kind == 6u8 && t.art_len == 0 {
+            find_cover(fd, body, len, mut t)
+        }
+        at = body + len
+    }
+}
+
+/// Reads a Vorbis comment list: a vendor text, a count, then `NAME=value` entries.
+pub fn read_comments(b: [u8], from: u64, mut t: Tags) {
+    let at: u64 = from + 4 + le32(b, from)
+    let count: u64 = std.num.min(le32(b, at), MAX_FRAMES)
+    at += 4
+    for _i in 0..count {
+        let len: u64 = le32(b, at)
+        at += 4
+        if len == 0 || at > b.len() || len > b.len() - at { return }
+        let entry: [u8] = b[at..at + len]
+        at += len
+        let eq: u64 = std.bytes.find_byte(entry, 0, entry.len(), 61u8)
+        if eq >= entry.len() || len > TEXT_LIMIT { continue }
+        let name: str = std.text.from_utf8_lossy(entry[..eq])
+        let value: str = clean(std.text.from_utf8_lossy(entry[eq + 1..]), NAME_LIMIT)
+        if name.eq_ignore_ascii_case("title") {
+            t.title = value
+        } else if name.eq_ignore_ascii_case("artist") && t.artist.is_empty() {
+            t.artist = value
+        } else if name.eq_ignore_ascii_case("album") {
+            t.album = value
+        }
+    }
+}
+
+priv fn read_ogg(fd: std.os.Fd, mut t: Tags) needs { std.sys.Fs } {
+    let b: Vec<u8> = fetch(fd, 0, 65536)
+    if find_bytes(b, 0, b"OpusTags") is .Some(at) {
+        read_comments(b, at + 8, mut t)
+    } else if find_bytes(b, 0, b"\x03vorbis") is .Some(at) {
+        read_comments(b, at + 7, mut t)
+    }
+}
+
+priv fn read_wav(fd: std.os.Fd, size: u64, mut t: Tags) needs { std.sys.Fs } {
+    let at: u64 = 12
+    let per_sec: u64 = 0
+    let seen: u64 = 0
+    while at + 8 <= size && seen < MAX_FRAMES {
+        seen += 1
+        let h: Vec<u8> = fetch(fd, at, 24)
+        let len: u64 = le32(h, 4)
+        if has_at(h, 0, b"fmt ") { per_sec = le32(h, 16) }
+        if has_at(h, 0, b"data") && per_sec > 0 {
+            t.dur = std.num.min(len, size) * 1000 / per_sec
+            return
+        }
+        at += 8 + len + (len & 1u64)
+    }
+}
+
+@derive(Copy)
+priv struct Atom { priv body: u64, priv end: u64 }
+
+/// The first box called `name` between `from` and `end`.
+priv fn find_atom(fd: std.os.Fd, from: u64, end: u64, name: [u8]) -> Option<Atom> needs { std.sys.Fs } {
+    let at: u64 = from
+    let seen: u64 = 0
+    while at + 8 <= end && seen < MAX_FRAMES {
+        seen += 1
+        let h: Vec<u8> = fetch(fd, at, 16)
+        let len: u64 = be(h, 0, 4)
+        let skip: u64 = 8
+        if len == 1 {
+            len = be(h, 8, 8)
+            skip = 16
+        } else if len == 0 {
+            len = end - at
+        }
+        if len < skip || len > end - at { return .None }
+        if has_at(h, 4, name) { return .Some(Atom { body: at + skip, end: at + len }) }
+        at += len
+    }
+    .None
+}
+
+priv fn read_mp4(fd: std.os.Fd, size: u64, mut t: Tags) needs { std.sys.Fs } {
+    let .Some(moov) = find_atom(fd, 0, size, b"moov") else { return }
+    if find_atom(fd, moov.body, moov.end, b"mvhd") is .Some(m) {
+        let b: Vec<u8> = fetch(fd, m.body, 32)
+        let wide: bool = b.len() > 0 && b[0] == 1u8
+        let scale: u64 = if wide { be(b, 20, 4) } else { be(b, 12, 4) }
+        let units: u64 = if wide { be(b, 24, 8) } else { be(b, 16, 4) }
+        if scale > 0 { t.dur = std.num.min(units, 1099511627776u64) * 1000 / scale }
+    }
+    let .Some(udta) = find_atom(fd, moov.body, moov.end, b"udta") else { return }
+    let .Some(meta) = find_atom(fd, udta.body, udta.end, b"meta") else { return }
+    let .Some(list) = find_atom(fd, meta.body + 4, meta.end, b"ilst") else { return }
+    t.title = mp4_text(fd, list, b"\xa9nam")
+    t.artist = mp4_text(fd, list, b"\xa9ART")
+    t.album = mp4_text(fd, list, b"\xa9alb")
+    if find_atom(fd, list.body, list.end, b"covr") is .Some(c) {
+        if find_atom(fd, c.body, c.end, b"data") is .Some(d) {
+            if d.end > d.body + 8 { find_cover(fd, d.body + 8, d.end - d.body - 8, mut t) }
+        }
+    }
+}
+
+priv fn mp4_text(fd: std.os.Fd, list: Atom, name: [u8]) -> str needs { std.sys.Fs } {
+    let .Some(a) = find_atom(fd, list.body, list.end, name) else { return "" }
+    let .Some(d) = find_atom(fd, a.body, a.end, b"data") else { return "" }
+    if d.end <= d.body + 8 { return "" }
+    let b: Vec<u8> = fetch(fd, d.body + 8, std.num.min(d.end - d.body - 8, TEXT_LIMIT))
+    clean(std.text.from_utf8_lossy(b), NAME_LIMIT)
+}
+
+/// Fills a missing title and artist from a file name such as `Artist - Title.mp3`.
+pub fn name_from_file(mut t: Tags, stem: str) {
+    if !t.title.is_empty() { return }
+    let cut: Option<u64> = (try stem.find(" - ")).ok()
+    if cut is .Some(at) && t.artist.is_empty() {
+        t.artist = clean(stem[..at], NAME_LIMIT)
+        t.title = clean(stem[at + 3..], NAME_LIMIT)
+    }
+    if t.title.is_empty() { t.title = clean(stem, NAME_LIMIT) }
+}

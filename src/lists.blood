@@ -1,0 +1,150 @@
+/// Saved playlists. A song in one is first a wish, a title and an artist, and becomes playable once
+/// it is found somewhere. Each playlist is a small file of its own, so saving one stays quick.
+namespace sanguine
+
+pub const MAX_LISTS: u64 = 200
+pub const MAX_SONGS: u64 = 3000
+const SPOTIFY_PAGE: str = "https://open.spotify.com/playlist/"
+
+@derive(std.Json, Eq, std.Show)
+pub struct Wish {
+    /// Number within its playlist. Places shift when songs leave, numbers do not.
+    pub n: u64 = 0,
+    pub title: str,
+    pub artist: str = "",
+    /// Length in the list it came from, which tells versions of a song apart.
+    pub want: u64 = 0,
+    /// Where it was found, as in the queue; empty while it is not.
+    pub src: str = "",
+    pub id: str = "",
+    pub dur: u64 = 0,
+    /// Where it was looked for without luck: nowhere yet, the "free" places, or "all" of them.
+    pub tried: str = "",
+}
+
+@derive(std.Json)
+pub struct Playlist {
+    pub id: str,
+    pub name: str,
+    /// The playlist's own page on Spotify, when it came from there.
+    pub from: str = "",
+    pub made: u64 = 0,
+    pub next: u64 = 1,
+    pub songs: Vec<Wish> = [],
+}
+
+@derive(std.Json)
+pub struct PlaylistView { pub id: str, pub name: str, pub from: str, pub songs: u64, pub found: u64 }
+
+/// One request to change a playlist. `op` picks which of the other fields count.
+@derive(std.Json)
+pub struct ListCommand {
+    pub op: str,
+    pub name: str = "",
+    pub from: str = "",
+    pub songs: Vec<Wish> = [],
+}
+
+pub fn Playlist.view(p: Playlist) -> PlaylistView {
+    let found: u64 = 0
+    for s in p.songs { if !s.src.is_empty() { found += 1 } }
+    PlaylistView { id: p.id.clone(), name: p.name.clone(), from: p.from.clone(), songs: p.songs.len(), found }
+}
+
+/// Whether `link` is the page of a playlist on Spotify and nothing else, since it is shown as a link.
+pub fn spotify_page(link: str) -> bool {
+    if !link.starts_with(SPOTIFY_PAGE) || link.len() == SPOTIFY_PAGE.len() || link.len() > 80 { return false }
+    letters_only(link[SPOTIFY_PAGE.len()..link.len()].clone())
+}
+
+/// Whether `text` is made of plain letters and digits only.
+pub fn letters_only(text: str) -> bool {
+    for c in text.chars() {
+        let letter: bool = (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32)
+        if !letter && !(c >= 48u32 && c <= 57u32) { return false }
+    }
+    true
+}
+
+/// Whether where a song was found is something the queue would take, or nothing yet.
+priv fn valid_place(w: Wish) -> bool {
+    if w.tried.len() > 4 || !letters_only(w.tried) { return false }
+    if w.src.is_empty() { return w.id.is_empty() }
+    valid_item(Item { src: w.src.clone(), id: w.id.clone(), title: "x" })
+}
+
+pub fn Playlist.apply(mut p: Playlist, c: ListCommand) -> Verdict {
+    if c.op == "add" { return add_songs(mut p, c.songs) }
+    if c.op == "set" { return place_songs(mut p, c.songs) }
+    if c.op == "remove" {
+        let gone: Vec<u64> = [s.n for s in c.songs]
+        p.songs.retain({ s => !gone.contains(s.n) })
+        return .Done
+    }
+    if c.op == "rename" {
+        let name: str = clean(c.name, NAME_LIMIT)
+        if name.is_empty() { return .Invalid }
+        p.name = name
+        return .Done
+    }
+    .Invalid
+}
+
+priv fn add_songs(mut p: Playlist, songs: Vec<Wish>) -> Verdict {
+    if p.songs.len() + songs.len() > MAX_SONGS { return .Full }
+    for s in songs { if clean(s.title, NAME_LIMIT).is_empty() || !valid_place(s) { return .Invalid } }
+    for s in songs {
+        p.songs.push(Wish {
+            n: p.next, title: clean(s.title, NAME_LIMIT), artist: clean(s.artist, NAME_LIMIT),
+            want: std.num.min(s.want, 86400000u64), dur: std.num.min(s.dur, 86400000u64),
+            src: s.src.clone(), id: s.id.clone(), tried: s.tried.clone(),
+        })
+        p.next += 1
+    }
+    .Done
+}
+
+/// Notes where songs were found. One that was removed meanwhile is passed over.
+priv fn place_songs(mut p: Playlist, songs: Vec<Wish>) -> Verdict {
+    for s in songs { if !valid_place(s) { return .Invalid } }
+    for s in songs {
+        for old in mut p.songs {
+            if old.n != s.n { continue }
+            old.src = s.src.clone()
+            old.id = s.id.clone()
+            old.dur = std.num.min(s.dur, 86400000u64)
+            old.tried = s.tried.clone()
+        }
+    }
+    .Done
+}
+
+priv fn list_file(home: str, id: str) -> str { std.path.join(std.path.join(home, "lists"), "$id.json") }
+
+/// All playlists, newest first. A file that cannot be read is left where it is and passed over.
+pub fn load_lists(home: str) -> Vec<Playlist> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(std.path.join(home, "lists"))? } catch { std.sys.IoError { .. } => [] }
+    let out: Vec<Playlist> = []
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let id: str = stem_of(e.name)
+        if !letters_only(id) { continue }
+        let read: Option<Playlist> = try {
+            .Some(std.json.decode<Playlist>(std.sys.Fs.read_text(list_file(home, id))?)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
+        }
+        if read is .Some(p) { out.push(Playlist { id, ..p }) }
+    }
+    out.sort_by({ a, b => b.made.cmp(a.made) })
+    out
+}
+
+pub fn save_list(home: str, p: Playlist) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(home, "lists"))?
+    std.sys.Fs.write_atomic(list_file(home, p.id), std.json.encode(p))?
+}
+
+pub fn drop_list(home: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(list_file(home, id))?
+}

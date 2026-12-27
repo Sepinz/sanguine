@@ -1,0 +1,129 @@
+/// Sanguine: a small music player for your own files and free catalogs, with jams friends can join.
+namespace sanguine
+
+const DEFAULT_PORT: u16 = 7070u16
+const CLOUDFLARED: str = "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"
+
+struct Options { port: u16 = DEFAULT_PORT, lan: bool = false, quiet: bool = false, home: str = "" }
+
+fn read_options(args: Vec<str>) -> Options fails { std.Malformed, std.Overflow, NotFound } {
+    let o: Options = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--lan" {
+            o.lan = true
+        } else if a == "--no-open" {
+            o.quiet = true
+        } else if a == "--port" {
+            i += 1
+            let n: u64 = std.num.parse_u64(args.get(i)?)?
+            if n == 0 || n > 65535 { fail std.Overflow {} }
+            o.port = n.to_u16()
+        } else if a == "--home" {
+            i += 1
+            o.home = args.get(i)?
+        } else {
+            fail std.Malformed { at: i }
+        }
+        i += 1
+    }
+    o
+}
+
+/// Loads what was saved, and makes a host key on the first start.
+fn boot(home: str, music: str) -> State needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(home)?
+    let settings: Settings = load_settings(home)?
+    if settings.key.len() < 32 {
+        settings.key = random_text(40)?
+        save_settings(home, settings)?
+    }
+    State { home: home.clone(), music: music.clone(), settings: move settings, lib: load_index(home), lists: load_lists(home) }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// This computer's address on the home network, for friends in the same house. Home routers hand
+/// out 192.168 or 10 addresses; other private ones are usually virtual machines.
+fn lan_address(port: u16) -> str needs { std.sys.Net } {
+    let found: Vec<std.sys.Ipv4Addr> = try { std.sys.Net.local_addrs()? } catch { std.sys.IoError { .. } => [] }
+    let best: str = ""
+    for a in found {
+        let text: str = "$a"
+        if text.starts_with("192.168.") || (best.is_empty() && text.starts_with("10.")) { best = "http://$text:$port" }
+    }
+    best
+}
+
+/// Opens the player in the default browser, or tells how to when `quiet` or when that fails.
+fn open_page(url: str, quiet: bool) needs { std.sys.Process, std.sys.Stdio } {
+    if quiet {
+        say("Your own link, not for friends: $url")
+        return
+    }
+    let c: std.sys.Command = std.sys.command("rundll32.exe")
+    c.args = ["url.dll,FileProtocolHandler", url.clone()]
+    if (try std.sys.Process.run_status(c)).is_err() { open_page(url, true) }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let o: Options = try { read_options(std.os.args())? } catch { _ => {
+            say("usage: sanguine [--port N] [--lan] [--no-open] [--home DIR]")
+            return 2
+        } }
+        let user: str = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+        let home: str = if o.home.is_empty() { std.path.join(user, ".sanguine") } else { o.home.clone() }
+        let music: str = if user.contains("\\") { "$user\\Music" } else { std.path.join(user, "Music") }
+        try {
+            let first: State = boot(home, music)?
+            let link: str = "http://127.0.0.1:${o.port}/?k=${first.settings.key}"
+            let state: Shared<Mutex<State>> = Shared.new_mutex<State>(move first)
+            defer Shared.release_mutex(move state)
+            let share: Shared<Mutex<Share>> = Shared.new_mutex<Share>(Share { lan: if o.lan { lan_address(o.port) } else { "" } })
+            defer Shared.release_mutex(move share)
+            let addr: u32 = if o.lan { http.ANY_ADDR } else { http.LOOPBACK }
+            let listener: std.os.Fd = try { http.listen_on(addr, o.port)? } catch { _ => {
+                say("Port ${o.port} is in use, most likely by a Sanguine that is already open. To run another: --port 7071")
+                if !o.quiet { open_page("http://127.0.0.1:${o.port}/", false) }
+                return 1
+            } }
+            defer std.sys.Net.close_quiet(move listener)
+            say("Sanguine is playing at http://127.0.0.1:${o.port}  (close this window to stop)")
+            open_page(link, o.quiet)
+            serve_all(listener, state, share, o.port)?
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                say("Could not start: $path")
+                1
+            },
+            std.os.Errno { .. } => {
+                say("Could not start: Windows gave no random numbers.")
+                1
+            },
+            _ => {
+                say("Could not start: two pages share an address.")
+                1
+            },
+        }
+    }
+}
+
+/// Serves until the program ends, with the tunnel looked after beside it.
+fn serve_all(listener: std.os.Fd, state: Shared<Mutex<State>>, share: Shared<Mutex<Share>>, port: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let options: http.ServeOptions = http.ServeOptions {
+        config: http.Config { max_body: 262144, idle_ms: 30000 }, max_conns: 512, tick_ms: .Some(1000),
+    }
+    scope {
+        let t = fork { tend_tunnel(share, port) }
+        defer {
+            Shared.with_mutex(share, { mut x => x.quit = true })
+            let _ = std.tasks.Task.join(move t)
+        }
+        provide { Player.Live(state, share), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            http.serve_exchange_on(listener, options)?
+        }
+    }
+}
