@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Sepinz/sanguine/releases/latest"><img src="https://img.shields.io/github/v/release/Sepinz/sanguine?label=download&labelColor=170b0d&color=c42219" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-c42219?labelColor=170b0d" alt="Windows 10 and 11">
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/server-Blood%200.0.25-c42219?labelColor=170b0d" alt="Server written in Blood 0.0.25"></a>
-  <img src="https://img.shields.io/badge/page-plain%20JavaScript-c42219?labelColor=170b0d" alt="Page written in plain JavaScript">
+  <a href="https://github.com/Sepinz/sanguine/releases/latest"><img src="docs/badge-download.svg" alt="Download, 1.7 MB"></a>
+  <a href="#get-started"><img src="docs/badge-windows.svg" alt="Windows 10 and 11"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="docs/badge-server.svg" alt="Server written in Blood"></a>
+  <a href="#build-it-yourself"><img src="docs/badge-page.svg" alt="Page written in plain JavaScript"></a>
 </p>
 
 <p align="center">
@@ -118,7 +118,7 @@ Most well-known songs are not on Audius, so for those you want YouTube.
 | Option | What it does |
 | --- | --- |
 | `--port 7071` | Uses another port (7070 is the default) |
-| `--lan` | Lets devices on your home network join without the internet link. Windows may ask about the firewall |
+| `--lan` | Lets devices at home join directly. Windows may ask about the firewall |
 | `--no-open` | Does not open the browser |
 | `--home DIR` | Keeps settings somewhere other than `%USERPROFILE%\.sanguine` |
 
